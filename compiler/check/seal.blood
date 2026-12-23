@@ -266,7 +266,7 @@ pub fn next_binder_level(s: State, scope: Vec<Binding>) -> u64 {
     level
 }
 
-pub fn fill_copy_receiver(d: blood.Def, expr: u32) -> std.meta.Expr fails { blood.Unsupported } {
+priv fn fill_copy_receiver(d: blood.Def, expr: u32) -> std.meta.Expr fails { blood.Unsupported } {
     let at = blood.Site.Expr { id: expr }
     if expr.to_u64() >= d.exprs.len() { fail missing(at, blood.Construct.Malformed) }
     let std.meta.ExprNode.Call { callee, type_args, has_member: false, member, args } = d.exprs[expr.to_u64()] else { fail missing(at, blood.Construct.Malformed) }

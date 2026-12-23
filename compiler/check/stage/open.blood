@@ -152,7 +152,6 @@ pub fn stage_open(env: Env, o: blood.Open, dups: Set<u64>) fails { blood.Rejecte
             if blood.builtin_copy_member(member) && !static_dot_receiver(env, expr, at)? {
                 let recvless = env.d.exprs[expr.to_u64()] is std.meta.ExprNode.Call { has_member, .. } && has_member
                 if recvless { fail reject(at, blood.Code.DotCall, [blood.DiagArg.Word { text: "a leading-dot .$member(..) has no owner's companion: $member is reserved, and the builtin copy takes its receiver, as a.$member()" }]) }
-                fill_copy_receiver(env.d, expr)?; ()
             }
         }
         blood.Open.ForType { expr } => {
