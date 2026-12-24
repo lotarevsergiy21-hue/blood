@@ -1369,6 +1369,8 @@ pub struct Shown {
     priv cell_medium: bool = false
     priv viewport_w: f32 = 0.0
     priv viewport_h: f32 = 0.0
+    priv prev_field_scroll_id: ui.Id = ui.Id.none()
+    priv prev_field_scroll: f32 = 0.0
     /// Reserved simultaneous ghost capacity (`cap` live + `cap` ghosts = `2 * cap` rows).
     ghost_cap: u64
 }
@@ -1448,6 +1450,8 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.cell_medium = false
     s.viewport_w = 0.0
     s.viewport_h = 0.0
+    s.prev_field_scroll_id = ui.Id.none()
+    s.prev_field_scroll = 0.0
     s.exiting_from = 0u32
     s.fade_exit_count = 0u64
 }

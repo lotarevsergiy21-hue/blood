@@ -1655,3 +1655,156 @@ test "field_preedit remaps cursor offsets across CRLF, controls, and Unicode sep
     w.input_with(mut app, .Preedit { text: only_ctrl, cursor_start: 0u32, cursor_end: 2u32 }, simple_app_draw, simple_app_on)
     assert w.eph.preedit is .None
 }
+
+priv enum FieldScrollMsg { Changed(str) }
+
+priv struct FieldScrollState {
+    priv value: str = ""
+    priv show_banner: bool = false
+}
+
+priv fn field_scroll_draw(s: FieldScrollState, mut v: ui.View<FieldScrollMsg>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        if s.show_banner {
+            v.text("banner", "notice", ui.StyleId.none())
+        }
+        let spec = ui.FieldSpec { h: .Fixed(40.0) }
+        v.field("fruit", "Fruit", s.value, spec) { move t => .Changed(move t) }
+    }
+}
+
+priv fn field_scroll_on(
+    mut s: FieldScrollState,
+    move msg: FieldScrollMsg,
+    move cmds: ui.Cmds<FieldScrollMsg>,
+) -> ui.Cmds<FieldScrollMsg> {
+    match msg {
+        .Changed(t) => { s.value = move t }
+    }
+    move cmds
+}
+
+priv enum TextFieldScrollMsg { Edit(ui.FieldChange) }
+
+priv struct TextFieldScrollState {
+    priv field: ui.TextField = ui.TextField {}
+}
+
+priv fn text_field_scroll_draw(s: TextFieldScrollState, mut v: ui.View<TextFieldScrollMsg>) {
+    let spec = ui.FieldSpec { h: .Fixed(40.0) }
+    v.text_field("fruit", "Fruit", s.field, spec) { move ch => .Edit(move ch) }
+}
+
+priv fn text_field_scroll_on(
+    mut s: TextFieldScrollState,
+    move msg: TextFieldScrollMsg,
+    move cmds: ui.Cmds<TextFieldScrollMsg>,
+) -> ui.Cmds<TextFieldScrollMsg> {
+    match msg {
+        .Edit(ch) => { let _ = s.field.apply_change(ch) }
+    }
+    move cmds
+}
+
+priv fn field_scroll_typed(text: str, click_count: u64) -> str {
+    let state = FieldScrollState {}
+    let scene = ui.Scene.open<FieldScrollMsg>(64, 240.0, 40.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let id = ui.key("root").child("fruit")
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    scene.input_with(mut state, .Focus { id }, field_scroll_draw, field_scroll_on)
+    scene.input_with(
+        mut state, .Commit { text: text.clone() }, field_scroll_draw, field_scroll_on,
+    )
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    for _ in 0..click_count {
+        scene.input_with(mut state, .Down { x: 40.0, y: 20.0 }, field_scroll_draw, field_scroll_on)
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+        scene.input_with(mut state, .Up { x: 40.0, y: 20.0 }, field_scroll_draw, field_scroll_on)
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    }
+    scene.input_with(mut state, .Commit { text: "X" }, field_scroll_draw, field_scroll_on)
+    state.value.clone()
+}
+
+test "clicking visible text in a scrolled View.field keeps scroll offset stable" {
+    let long = "a b c d e f g h i j k l m n o p q r s t u v w x y z 1 2 3 4 5 6 7 8 9"
+    assert field_scroll_typed("red apple", 2) == field_scroll_typed("red apple", 1)
+    let one_click = field_scroll_typed(long, 1)
+    assert !one_click.ends_with("X")
+    assert !one_click.starts_with("X")
+    assert field_scroll_typed(long, 2) == one_click
+
+    // Verify scroll stays fixed on visible click, survives node-index shift, and reveals Home.
+    let state = FieldScrollState {}
+    let scene = ui.Scene.open<FieldScrollMsg>(64, 240.0, 80.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let id = ui.key("root").child("fruit")
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    scene.input_with(mut state, .Focus { id }, field_scroll_draw, field_scroll_on)
+    scene.input_with(
+        mut state, .Commit { text: long.clone() }, field_scroll_draw, field_scroll_on,
+    )
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    assert scene.slab.shown.field_slides.len() == 1
+    let scrolled_dx = scene.slab.shown.field_slides[0].dx
+    assert scrolled_dx < 0.0
+
+    scene.input_with(mut state, .Down { x: 40.0, y: 20.0 }, field_scroll_draw, field_scroll_on)
+    scene.input_with(mut state, .Up { x: 40.0, y: 20.0 }, field_scroll_draw, field_scroll_on)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    assert scene.eph.caret is .Some(c) && c.at > 0 && c.at.to_u64() < long.len()
+    assert scene.slab.shown.field_slides[0].dx == scrolled_dx
+
+    // Inserting a sibling above the field shifts its node index; scroll stays preserved by Id.
+    state.show_banner = true
+    scene.invalidate()
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    assert scene.slab.shown.field_slides[0].dx == scrolled_dx
+
+    // Stepping left past the visible left edge scrolls back toward 0.
+    for _ in 0..8 {
+        scene.input_with(mut state, .Key { key: .Left }, field_scroll_draw, field_scroll_on)
+        let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    }
+    assert scene.slab.shown.field_slides[0].dx > scrolled_dx
+
+    // Jumping to start reveals the beginning of the text, and blurring resets scroll to 0.
+    scene.input_with(mut state, .Key { key: .Home }, field_scroll_draw, field_scroll_on)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    assert scene.slab.shown.field_slides[0].dx == 0.0
+
+    scene.input_with(mut state, .Key { key: .End }, field_scroll_draw, field_scroll_on)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    assert scene.slab.shown.field_slides[0].dx < 0.0
+
+    scene.input_with(mut state, .Focus { id: ui.Id.none() }, field_scroll_draw, field_scroll_on)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, field_scroll_draw)
+    assert scene.slab.shown.field_slides[0].dx == 0.0
+}
+
+test "clicking visible text in a scrolled View.text_field keeps scroll offset stable" {
+    let long = "a b c d e f g h i j k l m n o p q r s t u v w x y z 1 2 3 4 5 6 7 8 9"
+    let s1 = TextFieldScrollState {}
+    let w1 = ui.Scene.open<TextFieldScrollMsg>(64, 240.0, 40.0)
+    w1.prefer(.Instant)
+    let sh1 = ui.Window.headless(.Dark)
+    let id = ui.key("fruit")
+    let _ = w1.step_with(s1, mut sh1, ui.OutlineText {}, text_field_scroll_draw)
+    w1.input_with(mut s1, .Focus { id }, text_field_scroll_draw, text_field_scroll_on)
+    w1.input_with(
+        mut s1, .Commit { text: move long }, text_field_scroll_draw, text_field_scroll_on,
+    )
+    let _ = w1.step_with(s1, mut sh1, ui.OutlineText {}, text_field_scroll_draw)
+    let dx_before = w1.slab.shown.field_slides[0].dx
+    assert dx_before < 0.0
+
+    let text_len = s1.field.value.len()
+    w1.input_with(mut s1, .Down { x: 40.0, y: 20.0 }, text_field_scroll_draw, text_field_scroll_on)
+    w1.input_with(mut s1, .Up { x: 40.0, y: 20.0 }, text_field_scroll_draw, text_field_scroll_on)
+    let _ = w1.step_with(s1, mut sh1, ui.OutlineText {}, text_field_scroll_draw)
+    assert w1.eph.caret is .Some(c) && c.at > 0 && c.at.to_u64() < text_len
+    assert w1.slab.shown.field_slides[0].dx == dx_before
+}

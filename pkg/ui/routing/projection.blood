@@ -349,6 +349,27 @@ priv fn resolve_hover_node(decl: ui.engine.Decl, eph: ui.engine.Ephemera, st: ui
     (node_state, p_alpha * st.opacity_window.apply(eff_op), has_fx)
 }
 
+/// Previous frame's horizontal scroll offset for the focused single-line field, matched by
+/// node identity so index shifts across sibling insertions preserve scroll.
+@budget(max_heap_allocs: 0)
+priv fn focused_field_scroll(prev: ui.engine.Shown, eph: ui.engine.Ephemera) -> (ui.Id, f32) {
+    let id = eph.focus
+    if id.is_none() || prev.field_slides.len() == 0 { return (ui.Id.none(), 0.0) }
+    let .Some(caret) = eph.caret else { return (ui.Id.none(), 0.0) }
+    if caret.field != id { return (ui.Id.none(), 0.0) }
+    let live = prev.exiting_from.to_u64()
+    let limit = if live < prev.id.len() { live } else { prev.id.len() }
+    for slide in prev.field_slides {
+        let node = slide.node.to_u64()
+        if node < limit && prev.id[node] == id {
+            let scroll = 0.0 - slide.dx
+            let clean = if std.f32.is_finite(scroll) && scroll > 0.0 { scroll } else { 0.0 }
+            return (id, clean)
+        }
+    }
+    (ui.Id.none(), 0.0)
+}
+
 /// Phase 3 seals Shown for both the scheduler and synchronous live resize.
 /// Projection, accessibility and native encoding only borrow the sealed result.
 /// What this frame shows at its present time `t_ns`. Reads `decl`, `laid`, `eph` and
@@ -369,6 +390,9 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
     shown.cell_medium = laid.is_cell_medium()
     shown.viewport_w = laid.viewport_w
     shown.viewport_h = laid.viewport_h
+    let (prev_fid, prev_fscroll) = focused_field_scroll(prev, eph)
+    shown.prev_field_scroll_id = prev_fid
+    shown.prev_field_scroll = prev_fscroll
     let show_focus = focus_is_visible(decl, eph)
     shown.focus_visible = show_focus
     if n > 0u64 { shown.style.reserve(n) }
