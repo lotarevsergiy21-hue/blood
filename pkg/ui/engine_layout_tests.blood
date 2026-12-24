@@ -88,6 +88,42 @@ test "host memo compares bytes, fonts and wrap widths exactly and never answers 
     }
 }
 
+/// Binds the first available font family from `candidates` into `face`.
+priv fn bind_first_font(mut sh: ui.Window, face: u8, candidates: [str]) -> bool needs {
+    ui.WindowHost,
+} {
+    for family in candidates {
+        if sh.font(face, family, 0) {
+            return true
+        }
+    }
+    false
+}
+
+/// Binds a monospace font family available on the target OS into `face`.
+priv fn bind_mono_font(mut sh: ui.Window, face: u8) -> bool needs { ui.WindowHost } {
+    match std.os.target() {
+        .Windows => sh.font(face, "Consolas", 0),
+        .MacOs => sh.font(face, "Menlo", 0),
+        .Linux => bind_first_font(
+            mut sh,
+            face,
+            ["DejaVu Sans Mono", "Liberation Mono", "Noto Sans Mono"],
+        ),
+        .Wasm => sh.font(face, "monospace", 0),
+    }
+}
+
+/// Binds a proportional font family available on the target OS into `face`.
+priv fn bind_sans_font(mut sh: ui.Window, face: u8) -> bool needs { ui.WindowHost } {
+    match std.os.target() {
+        .Windows => sh.font(face, "Segoe UI", 0),
+        .MacOs => sh.font(face, "Helvetica", 0),
+        .Linux => bind_first_font(mut sh, face, ["DejaVu Sans", "Liberation Sans", "Noto Sans"]),
+        .Wasm => sh.font(face, "sans-serif", 0),
+    }
+}
+
 test "a host change invalidates cached measurements and mutable font slots always see their current binding" {
     provide { ui.WindowHost } {
         if ui.host_capabilities().is_empty() { return }
@@ -110,15 +146,15 @@ test "a host change invalidates cached measurements and mutable font slots alway
 
         let face = ui.FACE_USER
         label(mut v, s, ui.Font.sized(14.0, face))
-        let first = sh.font(face, "Menlo", 0)
+        let first = bind_mono_font(mut sh, face)
         assert first
         ui.engine.place_host(v.decl, 400.0, 100.0, sh, mut l)
-        // Width under the Menlo binding, cached across steady-state frames until rebound.
+        // Width under the monospace binding, cached across steady-state frames until rebound.
         let mono = l.line[1]
         assert l.all_probes() == 1 && mono > 0.0
         ui.engine.place_host(v.decl, 400.0, 100.0, sh, mut l)
         assert l.all_probes() == 0 && l.line[1] == mono
-        let second = sh.font(face, "Helvetica", 0)
+        let second = bind_sans_font(mut sh, face)
         assert second
         ui.engine.place_host(v.decl, 400.0, 100.0, sh, mut l)
         let sans = l.line[1]
