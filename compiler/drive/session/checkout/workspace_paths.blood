@@ -207,10 +207,53 @@ priv fn qv2_read_dir_build_entry(mut disk: blood.drive_core.Disk, dir: str, labe
     Result<str, str>.Ok { value: trimmed }
 }
 
-/// Resolve an explicit directory target on `Command.Build` (for non-library link kinds; `--cdylib`
-/// and `--staticlib` resolve package/directory targets in `qv2_library_exports`) from that
-/// directory's `package.blood`, then delegate omitted `entry` / `-o` handling to
-/// `cli_resolve_build_cmd`.
+/// Rebase an explicit path target for `--cdylib` / `--staticlib` from `launch_dir` onto `root`,
+/// since `qv2_library_exports` resolves directories against `root`-relative `member_dirs` and
+/// treats `.` as `root`. Bare names stay verbatim so package names and definitions keep resolving
+/// identically from any folder. Single-segment rebased directories keep a `./` prefix so an
+/// explicit directory operand cannot be shadowed by a same-named definition or another package.
+priv fn qv2_resolve_library_dir(
+    mut disk: blood.drive_core.Disk,
+    root: str,
+    launch_dir: str,
+    trimmed: str,
+) -> Result<str, str> needs { std.os.Libc } {
+    let system = disk.is_system()
+    let flavor = std.path.host_flavor()
+    let bs_sep = qv2_backslash_is_sep(system, flavor)
+    // Anchored paths must resolve relative to `launch_dir` (or absolute); unanchored paths like
+    // `libs/core` or `libs/core/` still fall through when absent under `launch_dir` so
+    // root-relative member paths keep working from subdirectories.
+    let anchored = trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || (bs_sep && (trimmed.starts_with(".\\") || trimmed.starts_with("..\\")))
+        || qv2_is_abs_arg(system, flavor, trimmed)
+    let explicit_path = anchored
+        || qv2_ends_with_sep(bs_sep, trimmed)
+        || trimmed.contains("/")
+        || (bs_sep && trimmed.contains("\\"))
+    if !explicit_path { return .Ok(trimmed.clone()) }
+    let .Some(clean) = qv2_resolve_dir_probe(mut disk, root, launch_dir, trimmed) else {
+        if anchored {
+            let hint = "pass a package directory or an entry (`blood build <entry>`)"
+            return .Err("directory not found: $trimmed; $hint")
+        }
+        return .Ok(trimmed.clone())
+    }
+    let .Some(rel) = qv2_dir_rel_under_root(disk, root, clean) else {
+        let hint = "run `blood build` inside $trimmed or pass an entry (`blood build <entry>`)"
+        return .Err("$trimmed is outside the current checkout ($root); $hint")
+    }
+    if rel == "." || rel.contains("/") { return .Ok(rel) }
+    .Ok("./$rel")
+}
+
+/// Resolve an explicit directory target on `Command.Build`: non-library link kinds read
+/// `Package.entry` from that directory's `package.blood`, while `--cdylib` and `--staticlib`
+/// rebase explicit path targets from `launch_dir` onto `root` for `qv2_library_exports`. Then
+/// delegate omitted `entry` / `-o` handling to `cli_resolve_build_cmd`.
 priv fn qv2_resolve_build_cmd(mut disk: blood.drive_core.Disk, root: str, cmd: Command, launch_dir: str) -> Result<Command, str> needs { std.os.Libc } {
     let owned = cmd.clone()
     let Command.Build { entry, out, target, dev, symbols, strip_blame, no_fallback, kind, state_type, emit_header, emit_ir, rt_prefix, sanitizer, lto, pgo, opt } = owned else {
@@ -220,7 +263,35 @@ priv fn qv2_resolve_build_cmd(mut disk: blood.drive_core.Disk, root: str, cmd: C
         return Result<Command, str>.Err { error: CLI_BUILD_EMIT_IR_NEEDS_OUT }
     }
     let trimmed = entry.trim()
-    if trimmed == "" || blood.drive_core.link_is_library(kind) {
+    if trimmed == "" {
+        return cli_resolve_build_cmd(mut disk, cmd, launch_dir, root)
+    }
+    if blood.drive_core.link_is_library(kind) {
+        let rebased = match qv2_resolve_library_dir(mut disk, root, launch_dir, trimmed) {
+            .Ok(next) => next
+            .Err(error) => return .Err(error)
+        }
+        if rebased != trimmed {
+            let updated: Command = .Build {
+                entry: rebased,
+                out,
+                target,
+                dev,
+                symbols,
+                strip_blame,
+                no_fallback,
+                kind,
+                state_type,
+                emit_header,
+                emit_ir,
+                rt_prefix,
+                sanitizer,
+                lto,
+                pgo,
+                opt,
+            }
+            return cli_resolve_build_cmd(mut disk, updated, launch_dir, root)
+        }
         return cli_resolve_build_cmd(mut disk, cmd, launch_dir, root)
     }
     let system = disk.is_system()

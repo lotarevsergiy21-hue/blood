@@ -53,9 +53,43 @@ test "drive dir target: build <dir> resolves Package.entry, honors -o, and refus
         assert dt_build_err(mut mem, "ws", Command.Build { entry: "docs", out: "", emit_ir: true }, "ws").contains("--emit-ir")
         assert dt_build_ok(mut mem, "ws", Command.Build { entry: "apps/tool", out: "ir-out", emit_ir: true }, "ws") == ("demo.main", "ir-out")
 
-        // `--cdylib` / `--staticlib` keep explicit directory targets for `qv2_library_exports`.
-        assert dt_build_ok(mut mem, "ws", Command.Build { entry: "libs/core", out: "libcore.so", kind: blood.drive_core.LinkKind.CDylib }, "ws") == ("libs/core", "libcore.so")
-        assert dt_build_ok(mut mem, "ws", Command.Build { entry: ".", out: "libcore.a", kind: blood.drive_core.LinkKind.StaticLib }, "ws/libs/core") == (".", "libcore.a")
+        // `--cdylib` / `--staticlib` skip `Package.entry` and rebase explicit paths onto `root`.
+        let lib_cd = Command.Build { entry: "libs/core", out: "libcore.so", kind: .CDylib }
+        assert dt_build_ok(mut mem, "ws", lib_cd, "ws") == ("libs/core", "libcore.so")
+        let lib_dot = Command.Build { entry: ".", out: "libcore.a", kind: .StaticLib }
+        assert dt_build_ok(mut mem, "ws", lib_dot, "ws/libs/core") == ("libs/core", "libcore.a")
+        let lib_root = Command.Build { entry: ".", out: "libboth.so", kind: .CDylib }
+        assert dt_build_ok(mut mem, "both", lib_root, "both") == (".", "libboth.so")
+        let lib_up = Command.Build { entry: "../..", out: "libws.so", kind: .CDylib }
+        assert dt_build_ok(mut mem, "ws", lib_up, "ws/libs/core") == (".", "libws.so")
+        let lib_sib = Command.Build { entry: "../blank", out: "libblank.so", kind: .CDylib }
+        assert dt_build_ok(mut mem, "ws", lib_sib, "ws/libs/core")
+            == ("libs/blank", "libblank.so")
+        let lib_rel = Command.Build { entry: "libs/core", out: "libcore.so", kind: .CDylib }
+        assert dt_build_ok(mut mem, "ws", lib_rel, "ws/apps/tool") == ("libs/core", "libcore.so")
+        let lib_rel_s = Command.Build { entry: "libs/core/", out: "libcore.so", kind: .CDylib }
+        assert dt_build_ok(mut mem, "ws", lib_rel_s, "ws/apps/tool")
+            == ("libs/core/", "libcore.so")
+        let lib_bare = Command.Build { entry: "core", out: "libcore.so", kind: .CDylib }
+        assert dt_build_ok(mut mem, "ws", lib_bare, "ws/libs/core") == ("core", "libcore.so")
+        let lib_ext = Command.Build { entry: "../outside", out: "libout.so", kind: .CDylib }
+        assert dt_build_err(mut mem, "ws", lib_ext, "ws").contains("outside the current checkout")
+        // Missing anchored paths (with or without trailing slash) must not fall back to `root`.
+        for miss in ["./missing/", "./libs/core", "../missing", "/abs/missing", ".\\missing\\"] {
+            let cmd = Command.Build { entry: miss.clone(), out: "libm.so", kind: .CDylib }
+            assert dt_build_err(mut mem, "ws", cmd, "ws/libs/core").contains("directory not found")
+        }
+        // Backslash relative paths on `Mem` (Windows separator folding) rebase cleanly.
+        let lib_bs_sib = Command.Build { entry: "..\\blank", out: "libb.so", kind: .CDylib }
+        assert dt_build_ok(mut mem, "ws", lib_bs_sib, "ws/libs/core")
+            == ("libs/blank", "libb.so")
+        let lib_bs_root = Command.Build { entry: "libs\\core", out: "libc.so", kind: .CDylib }
+        assert dt_build_ok(mut mem, "ws", lib_bs_root, "ws") == ("libs/core", "libc.so")
+        // Omitted `-o` keeps refusing directory-shaped entries (including rebased ones).
+        let lib_no_out = Command.Build { entry: ".", out: "", kind: .CDylib }
+        assert dt_build_err(mut mem, "both", lib_no_out, "both").contains("-o OUT")
+        assert dt_build_err(mut mem, "ws", lib_no_out, "ws/libs/core").contains("-o OUT")
+        assert dt_build_err(mut mem, "ws", lib_no_out, "ws/libs").contains("-o OUT")
 
         // Explicit symbol entry still passes through unchanged.
         assert dt_build_ok(mut mem, "ws", dt_linux_build("other.main", ""), "ws") == ("other.main", "other")
@@ -519,5 +553,278 @@ test "drive dir target: check <file.blood> resolves through a symlinked ancestor
             == ["$link_ws/dangling.blood"]
         assert dt_check_err(mut sys, ws_real, ws_real, ["sub/../dangling.blood"])
             .contains("does not exist")
+    }
+}
+
+/// Return whether any emitted `.ll` file in `ir_dir` contains `needle`.
+priv fn dir_target_ir_has(ir_dir: str, needle: str) -> bool needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(ir_dir)).ok() ?? return false
+    for e in entries {
+        if !e.name.ends_with(".ll") { continue }
+        let text = (try std.sys.Fs.read_text("$ir_dir/${e.name}")).ok() ?? continue
+        if text.contains(needle) { return true }
+    }
+    false
+}
+
+test "drive dir target: library build rebases dot and relative paths from workspace member" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = blood.drive_core.scratch_work_dir("dir-target-lib")?
+        defer { let _ = try std.os.remove_all(tmp) }
+        let sys = blood.drive_core.system_disk()
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        defer { let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } } }
+
+        // Workspace with both a root package and member packages.
+        let ws = "$tmp/ws"
+        std.os.mkdir_all("$ws/one")?
+        std.os.mkdir_all("$ws/two")?
+        std.os.mkdir_all("$ws/libs/core")?
+        std.sys.Fs.write(
+            "$ws/workspace.blood",
+            std.bytes.of_str("Workspace { members: [\".\", \"one\", \"two\", \"libs/core\"] }\n"),
+        )?
+        std.sys.Fs.write(
+            "$ws/package.blood",
+            std.bytes.of_str("Package { name: \"top\", ffi: Ffi { symbols: [\"f_top\"] } }\n"),
+        )?
+        std.sys.Fs.write(
+            "$ws/lib.blood",
+            std.bytes.of_str("namespace top\n@export(\"f_top\") pub fn f() -> u64 { 2 }\n"),
+        )?
+        std.sys.Fs.write(
+            "$ws/one/package.blood",
+            std.bytes.of_str("Package { name: \"one\", ffi: Ffi { symbols: [\"f_one\"] } }\n"),
+        )?
+        std.sys.Fs.write(
+            "$ws/one/lib.blood",
+            std.bytes.of_str("namespace one\n@export(\"f_one\") pub fn f() -> u64 { 1 }\n"),
+        )?
+        std.sys.Fs.write(
+            "$ws/two/package.blood",
+            std.bytes.of_str("Package { name: \"two\", ffi: Ffi { symbols: [\"f_two\"] } }\n"),
+        )?
+        std.sys.Fs.write(
+            "$ws/two/lib.blood",
+            std.bytes.of_str("namespace two\n@export(\"f_two\") pub fn f() -> u64 { 3 }\n"),
+        )?
+        std.sys.Fs.write(
+            "$ws/libs/core/package.blood",
+            std.bytes.of_str("Package { name: \"core\", ffi: Ffi { symbols: [\"f_core\"] } }\n"),
+        )?
+        std.sys.Fs.write(
+            "$ws/libs/core/lib.blood",
+            std.bytes.of_str("namespace core\n@export(\"f_core\") pub fn f() -> u64 { 4 }\n"),
+        )?
+
+        let ws_real = checkout_dir_key(sys, ws) ?? ws
+        let id = blood.emit.BinaryIdentity.from_hash(
+            blood.Hash { a: 91, b: 92, c: 93, d: 94 },
+            "",
+        )?
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let db = "$tmp/db-ws"
+
+        // Single-segment member uses `./one` to avoid shadowing by a same-named def or package.
+        let one_dot = Command.Build { entry: ".", out: "$tmp/one.so", kind: .CDylib }
+        assert dt_build_ok(mut sys, ws_real, one_dot, "$ws_real/one") == ("./one", "$tmp/one.so")
+        let one_no_out = Command.Build { entry: ".", out: "", kind: .CDylib }
+        assert dt_build_err(mut sys, ws_real, one_no_out, "$ws_real/one").contains("-o OUT")
+        // `./one` from `two/` must fail instead of falling back to root's `ws/one`.
+        let wrong_sib = Command.Build { entry: "./one", out: "$tmp/x.so", kind: .CDylib }
+        assert dt_build_err(mut sys, ws_real, wrong_sib, "$ws_real/two")
+            .contains("directory not found")
+
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir("$ws_real/one")? }
+        let one_ir = "$tmp/ir-one"
+        let r_one = qv2_run(
+            CliInvocation {
+                db: db.clone(),
+                branch: "main",
+                format: .Compact,
+                cmd: .Build { entry: ".", out: one_ir.clone(), kind: .CDylib, emit_ir: true },
+            },
+            ws_real,
+            mut lib,
+            id,
+            mut prof,
+        )?
+        assert r_one.code == 0
+        assert dir_target_ir_has(one_ir, "@f_one")
+        assert !dir_target_ir_has(one_ir, "@f_top")
+
+        let up_ir = "$tmp/ir-up"
+        let r_up = qv2_run(
+            CliInvocation {
+                db: db.clone(),
+                branch: "main",
+                format: .Compact,
+                cmd: .Build { entry: "..", out: up_ir.clone(), kind: .CDylib, emit_ir: true },
+            },
+            ws_real,
+            mut lib,
+            id,
+            mut prof,
+        )?
+        assert r_up.code == 0
+        assert dir_target_ir_has(up_ir, "@f_top")
+        assert !dir_target_ir_has(up_ir, "@f_one")
+
+        let sib_ir = "$tmp/ir-sib"
+        let r_sib = qv2_run(
+            CliInvocation {
+                db: db.clone(),
+                branch: "main",
+                format: .Compact,
+                cmd: .Build { entry: "../two", out: sib_ir.clone(), kind: .CDylib, emit_ir: true },
+            },
+            ws_real,
+            mut lib,
+            id,
+            mut prof,
+        )?
+        assert r_sib.code == 0
+        assert dir_target_ir_has(sib_ir, "@f_two")
+        assert !dir_target_ir_has(sib_ir, "@f_top")
+
+        let host = blood.drive_core.host_target_triple()
+        if qv2_link_refusal(.CDylib, host, .None) is .None {
+            let hdr = "$tmp/one.h"
+            let r_link = qv2_run(
+                CliInvocation {
+                    db: db.clone(),
+                    branch: "main",
+                    format: .Compact,
+                    cmd: .Build {
+                        entry: ".",
+                        out: "$tmp/libone.so",
+                        dev: true,
+                        kind: .CDylib,
+                        emit_header: .Some(hdr.clone()),
+                    },
+                },
+                ws_real,
+                mut lib,
+                id,
+                mut prof,
+            )?
+            assert r_link.code == 0
+            assert r_link.text.contains("ok: built one")
+            let htext = std.sys.Fs.read_text(hdr)?
+            assert htext.contains("f_one")
+            assert !htext.contains("f_top")
+        }
+
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir("$ws_real/libs/core")? }
+        let core_ir = "$tmp/ir-core"
+        let r_core = qv2_run(
+            CliInvocation {
+                db: db.clone(),
+                branch: "main",
+                format: .Compact,
+                cmd: .Build { entry: ".", out: core_ir.clone(), kind: .StaticLib, emit_ir: true },
+            },
+            ws_real,
+            mut lib,
+            id,
+            mut prof,
+        )?
+        assert r_core.code == 0
+        assert dir_target_ir_has(core_ir, "@f_core")
+        assert !dir_target_ir_has(core_ir, "@f_top")
+
+        // Root package named `one` must not shadow member directory `one/` (named `inner`).
+        let sws = "$tmp/shadow"
+        std.os.mkdir_all("$sws/one")?
+        std.sys.Fs.write(
+            "$sws/workspace.blood",
+            std.bytes.of_str("Workspace { members: [\".\", \"one\"] }\n"),
+        )?
+        std.sys.Fs.write(
+            "$sws/package.blood",
+            std.bytes.of_str("Package { name: \"one\", ffi: Ffi { symbols: [\"f_root\"] } }\n"),
+        )?
+        std.sys.Fs.write(
+            "$sws/lib.blood",
+            std.bytes.of_str("namespace root\n@export(\"f_root\") pub fn f() -> u64 { 5 }\n"),
+        )?
+        std.sys.Fs.write(
+            "$sws/one/package.blood",
+            std.bytes.of_str(
+                "Package { name: \"inner\", ffi: Ffi { symbols: [\"f_inner\"] } }\n",
+            ),
+        )?
+        std.sys.Fs.write(
+            "$sws/one/lib.blood",
+            std.bytes.of_str("namespace inner\n@export(\"f_inner\") pub fn f() -> u64 { 6 }\n"),
+        )?
+        let sws_real = checkout_dir_key(sys, sws) ?? sws
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir("$sws_real/one")? }
+        let sh_ir = "$tmp/ir-shadow"
+        let r_sh = qv2_run(
+            CliInvocation {
+                db: "$tmp/db-shadow",
+                branch: "main",
+                format: .Compact,
+                cmd: .Build { entry: ".", out: sh_ir.clone(), kind: .CDylib, emit_ir: true },
+            },
+            sws_real,
+            mut lib,
+            id,
+            mut prof,
+        )?
+        assert r_sh.code == 0
+        assert dir_target_ir_has(sh_ir, "@f_inner")
+        assert !dir_target_ir_has(sh_ir, "@f_root")
+
+        // Virtual workspace (no root package): `.` inside member works, `.` at root still fails.
+        let vws = "$tmp/virt"
+        std.os.mkdir_all("$vws/one")?
+        std.sys.Fs.write(
+            "$vws/workspace.blood",
+            std.bytes.of_str("Workspace { members: [\"one\"] }\n"),
+        )?
+        std.sys.Fs.write(
+            "$vws/one/package.blood",
+            std.bytes.of_str("Package { name: \"one\", ffi: Ffi { symbols: [\"f_virt\"] } }\n"),
+        )?
+        std.sys.Fs.write(
+            "$vws/one/lib.blood",
+            std.bytes.of_str("namespace one\n@export(\"f_virt\") pub fn f() -> u64 { 7 }\n"),
+        )?
+        let vws_real = checkout_dir_key(sys, vws) ?? vws
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir("$vws_real/one")? }
+        let v_ir = "$tmp/ir-virt"
+        let r_v = qv2_run(
+            CliInvocation {
+                db: "$tmp/db-virt",
+                branch: "main",
+                format: .Compact,
+                cmd: .Build { entry: ".", out: v_ir.clone(), kind: .CDylib, emit_ir: true },
+            },
+            vws_real,
+            mut lib,
+            id,
+            mut prof,
+        )?
+        assert r_v.code == 0
+        assert dir_target_ir_has(v_ir, "@f_virt")
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(vws_real.clone())? }
+        let r_vroot = qv2_run(
+            CliInvocation {
+                db: "$tmp/db-virt",
+                branch: "main",
+                format: .Compact,
+                cmd: .Build { entry: ".", out: "$tmp/ir-vroot", kind: .CDylib, emit_ir: true },
+            },
+            vws_real,
+            mut lib,
+            id,
+            mut prof,
+        )?
+        assert r_vroot.code == 1
+        assert r_vroot.text.contains("not found: definition `.`")
     }
 }
