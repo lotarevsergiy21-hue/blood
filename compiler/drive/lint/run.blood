@@ -367,14 +367,54 @@ priv fn lint_fix_run_passes(
     .Ok(LintFixOutcome { plan, remaining, unported, base_left, relint_remaining, entries: all_entries })
 }
 
+priv struct LintDeadOutput {
+    priv count: u64
+    priv text: str
+}
+
+/// Append a rendered `--dead` report and its non-zero summary line to plain-text lint output.
+priv fn lint_append_dead_text(mut out: str, dead_text: str, count: u64) {
+    out.push(dead_text)
+    if count > 0 { out.push("dead: $count definitions with no live caller\n") }
+}
+
 /// A fix's answer. `unported` lists expression rewrites that could not be applied (or remained
 /// after fixpoint convergence); only warning-level findings count toward `remaining`.
-priv fn lint_render_fix(report: blood.lint.LintReport, contexts: Map<str, blood.diag.DiagSpanContext>, outcome: LintFixOutcome, committed: Option<Vec<str>>, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered {
+priv fn lint_render_fix(
+    report: blood.lint.LintReport,
+    contexts: Map<str, blood.diag.DiagSpanContext>,
+    outcome: LintFixOutcome,
+    committed: Option<Vec<str>>,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
+    lint_render_fix_with_dead(report, contexts, outcome, committed, .None, fmt)
+}
+
+/// A fix's answer, optionally carrying the pre-fix `--dead` reachability report (matching
+/// `report`'s snapshot and line numbers) on all output formats.
+priv fn lint_render_fix_with_dead(
+    report: blood.lint.LintReport,
+    contexts: Map<str, blood.diag.DiagSpanContext>,
+    outcome: LintFixOutcome,
+    committed: Option<Vec<str>>,
+    move dead_graph: Option<LintGraph>,
+    fmt: blood.diag.RenderFormat,
+) -> blood.diag.Rendered {
     let plan = outcome.plan
     let remaining = outcome.remaining
     let unported = outcome.unported
-    let code: u8 = if remaining > 0u64 || plan.unmarked.len() != 0 { 1u8 } else { 0u8 }
-    if fmt is blood.diag.RenderFormat.Json {
+    let dead_out: Option<LintDeadOutput> = match move dead_graph {
+        .Some(graph) => {
+            let count = graph.dead.len()
+            let drep = render_dead(lint_dead_report(move graph), fmt)
+            .Some(LintDeadOutput { count, text: move drep.text })
+        }
+        .None => .None
+    }
+    let dead_count: u64 = if dead_out is .Some(d) { d.count } else { 0 }
+    let has_left = remaining > 0 || plan.unmarked.len() != 0 || dead_count > 0
+    let code: u8 = if has_left { 1 } else { 0 }
+    if fmt is .Json {
         let lint = blood.diag.render_lint_with_contexts(report, contexts, fmt).text
         let ok_s = if code == 0 { "true" } else { "false" }
         let written_s = if committed is .Some(files) && files.len() != 0 { "true" } else { "false" }
@@ -382,7 +422,11 @@ priv fn lint_render_fix(report: blood.lint.LintReport, contexts: Map<str, blood.
         let unmarked_s = std.json.encode(plan.unmarked)
         let text = "{\"ok\": $ok_s, \"lint\": $lint_s, \"sites\": ${plan.edits.len()}, "
         text.push("\"written\": $written_s, \"remaining\": $remaining, ")
-        text.push("\"unported\": ${unported.len()}, \"unmarked\": $unmarked_s}\n")
+        text.push("\"unported\": ${unported.len()}, \"unmarked\": $unmarked_s")
+        if dead_out is .Some(d) {
+            text.push(", \"dead\": ${std.text.trim(d.text)}")
+        }
+        text.push("}\n")
         return blood.diag.Rendered { text, code }
     }
     let out = blood.diag.render_lint_with_contexts(report, contexts, fmt).text
@@ -408,7 +452,11 @@ priv fn lint_render_fix(report: blood.lint.LintReport, contexts: Map<str, blood.
     if plan.unmarked.len() != 0 { out.push("lint --fix: ${plan.unmarked.len()} declarations could not be marked: ${std.text.join(plan.unmarked, ", ")}\n") }
     if unported.len() != 0 { out.push("lint --fix: ${unported.len()} expression rewrites are not applied yet (${std.text.join(unported, ", ")})\n") }
     if remaining > 0u64 { out.push("lint --fix: $remaining warnings left unfixed\n") }
-    let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || code != 0 {
+    if dead_out is .Some(d) {
+        lint_append_dead_text(mut out, d.text, d.count)
+    }
+    // `HumanDoc.LintFix` has no dead-code sections; omit `doc` so TTY output prints full `text`.
+    let doc: Option<blood.diag.HumanDoc> = if dead_out is .None && (fmt is .Tty || code != 0) {
         .Some(build_lint_fix_doc(contexts, outcome, committed))
     } else { .None }
     blood.diag.Rendered { text: out, code, doc }
@@ -798,8 +846,10 @@ priv fn exec_lint_v2_hooked(
     let _ = blood.drive_core.finish_span(mut prof, pick)
     match fix {
         Option.Some(apply) => {
-            // Nothing machine-applicable: the report alone, exactly as V1 answers.
-            if marks.len() == 0 && expr_fixes.len() == 0 { return blood.diag.render_lint_with_contexts(report, contexts, fmt) }
+            // Nothing machine-applicable: the report alone (plus `--dead` when requested).
+            if marks.len() == 0 && expr_fixes.len() == 0 {
+                return lint_render_report(report, contexts, move graph, dead, fmt)
+            }
             let outcome = match lint_fix_run_passes(
                 inv, root, mut lib, identity, mut prof, mut disk, mut read,
                 report, marks, expr_fixes, finding_paths, entry_at, mut names,
@@ -808,17 +858,28 @@ priv fn exec_lint_v2_hooked(
                 Result.Err(error) => return error
                 Result.Ok(value) => value
             }
-            if outcome.plan.edits.len() == 0 { return lint_render_fix(report, contexts, outcome, .None, fmt) }
+            let dead_graph: Option<LintGraph> = if dead { .Some(move graph) } else { .None }
+            if outcome.plan.edits.len() == 0 {
+                return lint_render_fix_with_dead(
+                    report, contexts, outcome, .None, move dead_graph, fmt,
+                )
+            }
             // `--frozen` answers the snapshot: a fix it would apply is planned, never written.
             let eff: Apply = if inv.frozen { Apply.DryRun } else { apply }
-            if eff is Apply.DryRun { return lint_render_fix(report, contexts, outcome, .None, fmt) }
+            if eff is Apply.DryRun {
+                return lint_render_fix_with_dead(
+                    report, contexts, outcome, .None, move dead_graph, fmt,
+                )
+            }
             match commit_file_edits_hooked(mut disk, root, outcome.plan.changes.view_of(), ".blood-lint") {
-                .Applied { committed } => lint_render_fix(report, contexts, outcome, .Some(committed), fmt)
+                .Applied { committed } => lint_render_fix_with_dead(
+                    report, contexts, outcome, .Some(committed), move dead_graph, fmt,
+                )
                 .Aborted { abort, unrestored } => lint_fix_render_abort(abort, unrestored, fmt)
             }
         }
         Option.None => {
-            let answer = lint_render_report(report, contexts, graph, dead, fmt)
+            let answer = lint_render_report(report, contexts, move graph, dead, fmt)
             // Only a verdict over exactly the sealed checkout is kept: an admit that imported
             // anything read bytes the key does not name.
             if !inv.frozen && from_seal && read.records == 0 && cache_key is Option.Some(k) { lint_cache_write(inv.db, k, answer) }
@@ -848,8 +909,7 @@ priv fn lint_render_report(report: blood.lint.LintReport, contexts: Map<str, blo
         }
         return blood.diag.Rendered { text, code }
     }
-    text.push(drep.text)
-    if count > 0 { text.push("dead: $count definitions with no live caller\n") }
+    lint_append_dead_text(mut text, drep.text, count)
     let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty || code != 0 {
         let base_doc = match move out_doc {
             .Some(d) => d

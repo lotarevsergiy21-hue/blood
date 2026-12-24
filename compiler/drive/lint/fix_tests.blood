@@ -812,3 +812,201 @@ test "ws_line_ending picks dominant ending and lint --fix avoids CRLF in majorit
     }
 }
 
+test "lint --dead --fix preserves dead-code report and exit status across fix paths" {
+    let item = DeadItem {
+        name: "app.old",
+        binding: "app.old",
+        kind: "fn",
+        file: "a.blood",
+        line: 4,
+        lines: 2,
+        sharers: 0,
+    }
+    let test_item = DeadItem {
+        name: "app.helper",
+        binding: "app.helper",
+        kind: "fn",
+        file: "a.blood",
+        line: 8,
+        lines: 1,
+        sharers: 0,
+    }
+    let zero_out = LintFixOutcome {
+        plan: LintFixPlan { edits: [], unmarked: [] },
+        remaining: 0,
+        unported: ["app.f"],
+    }
+    let one_graph = LintGraph { paths: [], dead: [item], test_only: [], excluded: [] }
+
+    // 0-edit fix wrapper with a dead definition sets code 1, ok false, and omits `doc` on TTY.
+    let z_json = lint_render_fix_with_dead(
+        blood.lint.LintReport.empty(),
+        Map.new(),
+        zero_out,
+        .None,
+        .Some(one_graph.clone()),
+        .Json,
+    )
+    assert z_json.code == 1
+    let z_val = std.json.decode<std.json.Value>(z_json.text.trim())?
+    assert z_val.get_view("ok") is .Some(v) && v.as_bool() == .Some(false)
+    assert z_val.get_view("sites") is .Some(v) && v.as_u64() == .Some(0)
+    assert z_val.get_view("dead") is .Some(dv)
+        && dv.get_view("dead_count") is .Some(cv)
+        && cv.as_u64() == .Some(1)
+    assert z_json.text.contains("app.old")
+
+    let z_tty = lint_render_fix_with_dead(
+        blood.lint.LintReport.empty(),
+        Map.new(),
+        zero_out,
+        .None,
+        .Some(one_graph.clone()),
+        .Tty,
+    )
+    assert z_tty.code == 1
+    assert z_tty.doc is .None
+    assert z_tty.text.contains("nothing to change")
+    assert z_tty.text.contains("app.old")
+    assert z_tty.text.contains("dead: 1 definitions with no live caller")
+
+    // Applied TTY output with `dead` also keeps `doc` empty and emits both sections via terminal.
+    let app_tty = lint_render_fix_with_dead(
+        blood.lint.LintReport.empty(),
+        Map.new(),
+        zero_out,
+        .Some(["a.blood"]),
+        .Some(one_graph),
+        .Tty,
+    )
+    assert app_tty.code == 1
+    assert app_tty.doc is .None
+    let drive_out = DriveOutput {
+        rendered: app_tty,
+        to_stdout: true,
+        color: .Never,
+        format: .Tty,
+        profile: .Off,
+        style_eligible: true,
+    }
+    let term_streams = ColorStreams { stdout: true, use_scalpel: true, mono_frames: true }
+    let term_text = format_terminal_output(drive_out, term_streams)
+    assert term_text.contains("committed: wrote a.blood")
+    assert term_text.contains("app.old")
+
+    // Test-only definitions with zero dead definitions stay ok (code 0) and remain visible.
+    let to_graph = LintGraph { paths: [], dead: [], test_only: [test_item], excluded: [] }
+    let t_json = lint_render_fix_with_dead(
+        blood.lint.LintReport.empty(),
+        Map.new(),
+        zero_out,
+        .None,
+        .Some(to_graph.clone()),
+        .Json,
+    )
+    assert t_json.code == 0
+    let t_val = std.json.decode<std.json.Value>(t_json.text.trim())?
+    assert t_val.get_view("ok") is .Some(v) && v.as_bool() == .Some(true)
+    assert t_val.get_view("dead") is .Some(dv)
+        && dv.get_view("dead_count") is .Some(cv)
+        && cv.as_u64() == .Some(0)
+    assert t_json.text.contains("app.helper")
+
+    let t_tty = lint_render_fix_with_dead(
+        blood.lint.LintReport.empty(),
+        Map.new(),
+        zero_out,
+        .None,
+        .Some(to_graph),
+        .Tty,
+    )
+    assert t_tty.code == 0
+    assert t_tty.doc is .None
+    assert t_tty.text.contains("dead: none")
+    assert t_tty.text.contains("app.helper")
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp_base = blood.drive_core.env_text("TMPDIR")
+        let base_dir = if tmp_base != "" { tmp_base } else { "/tmp" }
+        let dir = std.os.temp_dir(base_dir, "lft-dead-fix")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let hash = blood.Hash { a: 0x46, b: 0x57, c: 0x68, d: 0x79 }
+        let id = blood.emit.BinaryIdentity.from_hash(hash, "")?
+        let root = "$dir/app"
+        let db = "$dir/db"
+        let src = "namespace app\n"
+        src.push("pub fn lonely() -> u64 { leaf() }\n")
+        src.push("priv fn leaf() -> u64 { 7 }\n")
+        src.push("pub fn echo(x: u64) -> u64 { x.clone() }\n")
+        src.push("pub fn main() -> u64 { 0 }\n")
+        b2b_put(root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
+        b2b_put(root, "main.blood", src)
+
+        // Dry-run JSON: 1 planned fix leaves 0 warnings, yet dead code keeps exit 1 and ok false.
+        let dry_cmd: Command = .Lint { targets: [], fix: .Some(.DryRun), dead: true }
+        let dry_ji = CliInvocation { format: .Json, ..b2b_inv(db, dry_cmd) }
+        let dry_j = b2b_lint(root, dry_ji, id)
+        assert dry_j.code == 1
+        assert b2b_read(root, "main.blood") == src
+        let dj = std.json.decode<std.json.Value>(dry_j.text.trim())?
+        assert dj.get_view("ok") is .Some(v) && v.as_bool() == .Some(false)
+        assert dj.get_view("written") is .Some(v) && v.as_bool() == .Some(false)
+        assert dj.get_view("sites") is .Some(v) && v.as_u64() == .Some(1)
+        assert dj.get_view("remaining") is .Some(v) && v.as_u64() == .Some(0)
+        assert dj.get_view("dead") is .Some(dv)
+            && dv.get_view("dead_count") is .Some(cv)
+            && cv.as_u64() == .Some(3)
+        assert dry_j.text.contains("app.lonely")
+        assert dry_j.text.contains("app.leaf")
+
+        // Dry-run TTY: prints both fix output and dead report, and drops `doc` so TTY keeps both.
+        let dry_ti = CliInvocation { format: .Tty, ..b2b_inv(db, dry_cmd) }
+        let dry_t = b2b_lint(root, dry_ti, id)
+        assert dry_t.code == 1
+        assert dry_t.doc is .None
+        assert dry_t.text.contains("dry run: nothing written")
+        assert dry_t.text.contains("app.lonely")
+        assert dry_t.text.contains("dead: 3 definitions with no live caller")
+
+        // Frozen commit turns into dry-run and still preserves the dead report without writing.
+        let fix_cmd: Command = .Lint { targets: [], fix: .Some(.Commit), dead: true }
+        let frz_i = CliInvocation { frozen: true, format: .Compact, ..b2b_inv(db, fix_cmd) }
+        let frz = b2b_lint(root, frz_i, id)
+        assert frz.code == 1
+        assert b2b_read(root, "main.blood") == src
+        assert frz.text.contains("dry run: nothing written")
+        assert frz.text.contains("app.lonely")
+
+        // Commit JSON: applies the edit and still attaches `dead` with exit 1 and ok false.
+        let fix_ji = CliInvocation { format: .Json, ..b2b_inv(db, fix_cmd) }
+        let fix_j = b2b_lint(root, fix_ji, id)
+        assert fix_j.code == 1
+        assert !b2b_read(root, "main.blood").contains("x.clone()")
+        let fj = std.json.decode<std.json.Value>(fix_j.text.trim())?
+        assert fj.get_view("ok") is .Some(v) && v.as_bool() == .Some(false)
+        assert fj.get_view("written") is .Some(v) && v.as_bool() == .Some(true)
+        assert fj.get_view("sites") is .Some(v) && v.as_u64() == .Some(1)
+        assert fj.get_view("remaining") is .Some(v) && v.as_u64() == .Some(0)
+        assert fj.get_view("dead") is .Some(dv)
+            && dv.get_view("dead_count") is .Some(cv)
+            && cv.as_u64() == .Some(3)
+        assert fix_j.text.contains("app.lonely")
+
+        // No-fix path after commit: returns the plain lint+dead report with exit 1 and `dead`.
+        let post_ji = CliInvocation { format: .Json, ..b2b_inv(db, dry_cmd) }
+        let post_j = b2b_lint(root, post_ji, id)
+        assert post_j.code == 1
+        let pj = std.json.decode<std.json.Value>(post_j.text.trim())?
+        assert pj.get_view("written") is .None
+        assert pj.get_view("dead") is .Some(dv)
+            && dv.get_view("dead_count") is .Some(cv)
+            && cv.as_u64() == .Some(3)
+        assert post_j.text.contains("app.lonely")
+
+        let post_ti = CliInvocation { format: .Tty, ..b2b_inv(db, dry_cmd) }
+        let post_t = b2b_lint(root, post_ti, id)
+        assert post_t.code == 1
+        assert post_t.doc is .Some
+        assert post_t.text.contains("app.lonely")
+    }
+}
