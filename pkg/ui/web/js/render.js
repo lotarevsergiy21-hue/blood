@@ -1,9 +1,15 @@
 import {
   STRIDE, QUAD, QUAD_KIND, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH, RUN, CLIP, BINDING, FACE, ROLE,
-  CTRL_OVERLAY, QUAD_OVERLAY, QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, QUAD_OVERLAY_BAND_MASK, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP,
+  CTRL_OVERLAY, QUAD_OVERLAY, QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, QUAD_OVERLAY_BAND_MASK, RUN_TRIM_CAP, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, RUN_WRAP_HEIGHT_RATIO, NO_CLIP,
 } from './abi.js'
 
 const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+const RUN_WRAP_RATIO_F32 = Math.fround(RUN_WRAP_HEIGHT_RATIO)
+// Matches OutlineText.line (16 pt) at 13 pt body size (pkg/ui/inspect/tape.blood) and txa_fallback_line_h.
+const DEFAULT_LINE_HEIGHT_RATIO = 16 / 13
+const segmenter = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter('und', { granularity: 'grapheme' })
+  : null
 
 const FACES = {
   [FACE.regular]: '400 {s}px system-ui,sans-serif',
@@ -1214,9 +1220,77 @@ export async function renderer(back, fail, overlay = null) {
   return ['Canvas 2D', draw, () => {}]
 }
 
+function graphemeUnits(s) {
+  return segmenter ? [...segmenter.segment(s)].map(x => x.segment) : [...s]
+}
+
+// Greedily wraps `text` on newlines and ASCII spaces within `maxW`, breaking overlong words on
+// grapheme boundaries (at least one unit per line) and stopping once `maxLines` are collected.
+function wrapLines(text, maxW, measure, maxLines) {
+  if (!text || maxLines <= 0) return []
+  const hasBreak = text.indexOf('\n') !== -1 || text.indexOf('\r') !== -1
+  if (!hasBreak && measure(text) <= maxW) return [text]
+  const lines = []
+  const paragraphs = hasBreak ? text.split(/\r?\n/) : [text]
+  for (let p = 0; p < paragraphs.length && lines.length < maxLines; p++) {
+    const para = paragraphs[p]
+    if (!para) { lines.push(''); continue }
+    if (hasBreak && measure(para) <= maxW) { lines.push(para); continue }
+    let line = ''
+    let spaces = 0
+    let i = 0
+    while (i < para.length && lines.length < maxLines) {
+      if (para[i] === ' ') {
+        spaces++
+        i++
+        continue
+      }
+      const start = i
+      while (i < para.length && para[i] !== ' ') i++
+      const word = para.slice(start, i)
+      const pad = spaces > 0 ? ' '.repeat(spaces) : ''
+      spaces = 0
+      if (line) {
+        const cand = line + pad + word
+        if (measure(cand) <= maxW) { line = cand; continue }
+        lines.push(line)
+        line = ''
+        if (lines.length >= maxLines) break
+      } else if (pad) {
+        const cand = pad + word
+        if (measure(cand) <= maxW) { line = cand; continue }
+      }
+      if ((start > 0 || i < para.length) && measure(word) <= maxW) { line = word; continue }
+      const units = graphemeUnits(word)
+      let pos = 0
+      while (pos < units.length && lines.length < maxLines) {
+        let lo = pos + 1
+        let hi = pos + 1
+        let step = 1
+        while (hi < units.length && measure(units.slice(pos, hi).join('')) <= maxW) {
+          lo = hi
+          step *= 2
+          hi = Math.min(units.length, pos + step)
+        }
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >>> 1
+          if (measure(units.slice(pos, mid).join('')) <= maxW) lo = mid
+          else hi = mid - 1
+        }
+        const chunk = units.slice(pos, lo).join('')
+        pos = lo
+        if (pos < units.length) lines.push(chunk)
+        else line = chunk
+      }
+    }
+    if (lines.length < maxLines && (line || !para.trim())) lines.push(line)
+  }
+  return lines
+}
+
 function paintRun(ink, r, scale) {
   if (!hasRunBox(r)) return
-  const { text, face, size, scaleY = 1, align, ink: fill, x, y, w, h, bounds, radii } = r
+  const { text, face, size, scaleY = 1, align, trimCap = false, ink: fill, x, y, w, h, bounds, radii } = r
   ink.save()
   try {
     reset2dPaintState(ink)
@@ -1237,13 +1311,56 @@ function paintRun(ink, r, scale) {
     ink.textAlign = ['left', 'center', 'right'][align] ?? 'left'
     ink.fillStyle = fill
     const tx = x + (align & 3) * w / 2
-    const cy = Math.round((y + h / 2) * scale) / scale
-    if (scaleY !== 1) {
-      ink.translate(0, cy)
-      ink.scale(1, scaleY)
-      ink.fillText(text, tx, 0)
+    // Match text_run_is_wrapped (pkg/ui/gpu/abi.blood): wrap when RUN_TRIM_CAP is clear and
+    // unscaled height exceeds f32 size * RUN_WRAP_HEIGHT_RATIO (skipping mocks without measureText).
+    const wrapped = !trimCap && typeof ink.measureText === 'function'
+      && Number.isFinite(size) && size > 0
+      && Number.isFinite(scaleY) && scaleY > 0
+      && h > Math.fround(size * RUN_WRAP_RATIO_F32) * scaleY
+    if (wrapped) {
+      const stepY = size * DEFAULT_LINE_HEIGHT_RATIO * scaleY
+      if (!(Number.isFinite(stepY) && stepY > 0)) return
+      const padY = 0.5 * scaleY + (Number.isFinite(scale) && scale > 0 ? 1 / scale : 0)
+      const clipBottom = clipState === 'box' ? bounds[1] + bounds[3] : Infinity
+      const visH = clipState === 'box' && Number.isFinite(clipBottom)
+        ? Math.min(h, Math.max(0, clipBottom + padY - y)) : h
+      // Use ceil (minus 0.5 tolerance for f32 rounding) so runs in (2.2, 32/13) keep their 2nd line;
+      // the run-box clip above crops any bottom overhang.
+      const maxLines = Math.max(0, Math.ceil((visH - 0.5 * scaleY) / stepY))
+      const measure = s => {
+        const mw = ink.measureText(s)?.width
+        return Number.isFinite(mw) && mw >= 0 ? mw : Infinity
+      }
+      const lines = wrapLines(text, w, measure, maxLines)
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]
+        if (!line) continue
+        const lineTop = y + i * stepY
+        if (clipState === 'box' && Number.isFinite(clipBottom) && lineTop >= clipBottom + padY) break
+        if (clipState === 'box' && lineTop + stepY <= bounds[1] - padY) continue
+        const lineCy = Math.round((lineTop + stepY / 2) * scale) / scale
+        if (scaleY !== 1) {
+          ink.save()
+          try {
+            ink.translate(0, lineCy)
+            ink.scale(1, scaleY)
+            ink.fillText(line, tx, 0)
+          } finally {
+            ink.restore()
+          }
+        } else {
+          ink.fillText(line, tx, lineCy)
+        }
+      }
     } else {
-      ink.fillText(text, tx, cy)
+      const cy = Math.round((y + h / 2) * scale) / scale
+      if (scaleY !== 1) {
+        ink.translate(0, cy)
+        ink.scale(1, scaleY)
+        ink.fillText(text, tx, 0)
+      } else {
+        ink.fillText(text, tx, cy)
+      }
     }
   } finally {
     ink.restore()
@@ -1338,6 +1455,7 @@ export function readRuns(buffer, r, nr, text, nt, clips = null, clipCount = 0) {
       face,
       weight: face === 1 ? 500 : face === 2 ? 600 : face === 3 ? 700 : face === 5 ? 300 : 400,
       align: rawAlign & 3,
+      trimCap: (rawAlign & RUN_TRIM_CAP) !== 0,
       overlay: (rawAlign & RUN_OVERLAY) !== 0,
       ink: `rgba(${red},${green},${blue},${alpha / 255})`,
       text: decoder.decode(new Uint8Array(buffer, text + start, length)),

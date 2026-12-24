@@ -6,7 +6,7 @@ import {
   ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
   QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
-  RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP, MOD_REPEAT, HOST_KEY,
+  RUN, RUN_TRIM_CAP, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, RUN_WRAP_HEIGHT_RATIO, NO_CLIP, CLIP, EDIT_OP, MOD_REPEAT, HOST_KEY,
 } from './abi.js'
 import { openWindow } from './window.js'
 import { decodeHalf, drawQuads2d, hasOverlayQuads, isSuppressedQuad, labels, readRuns, partitionQuads, renderer } from './render.js'
@@ -9473,6 +9473,121 @@ function makeMockWindow() {
     if (orig.gpu) Object.defineProperty(globalThis.navigator, 'gpu', orig.gpu)
     else delete globalThis.navigator.gpu
   }
+}
+
+// 48. Tall text runs without RUN_TRIM_CAP wrap greedily with alignment, newlines, long-word breaks, and clipping (#2266).
+{
+  const mkWrapCtx = (charW = 10) => {
+    const fc = makeFakeCtx()
+    fc.ctx.measureText = s => ({ width: [...s].length * charW })
+    return fc
+  }
+  const mkRun = (overrides = {}) => ({
+    text: 'hello world again', face: 0, size: 13, align: 0, trimCap: false, overlay: false,
+    ink: '#fff', x: 10, y: 20, w: 60, h: 64, bounds: [0, 0, 0, 0], radii: null, band: 0, ...overrides,
+  })
+
+  // Left, center, and right alignment on multi-line wrapped text (3-arg fillText, no trailing break spaces).
+  for (const [align, wantX] of [[0, 10], [1, 40], [2, 70]]) {
+    const wc = mkWrapCtx(10)
+    labels(wc.ctx, [mkRun({ align })], 200, 200, 1)
+    assert.deepEqual(wc.ops.map(o => [o.text, o.x, o.y, o.argCount]), [
+      ['hello', wantX, 28, 3],
+      ['world', wantX, 44, 3],
+      ['again', wantX, 60, 3],
+    ])
+  }
+
+  // Exact f32 2.2x height boundary, RUN_TRIM_CAP (via readRuns), and vertical scaleY stay single-line.
+  const enc = new TextEncoder().encode('hello world')
+  const buf = new ArrayBuffer(256 + 2 * STRIDE.run)
+  new Uint8Array(buf, 0, enc.length).set(enc)
+  const dv = new DataView(buf)
+  const exactH = Math.fround(16 * Math.fround(RUN_WRAP_HEIGHT_RATIO))
+  for (const [i, alignByte, h] of [[0, 0, exactH], [1, RUN_TRIM_CAP | 1, 100]]) {
+    const p = 256 + i * STRIDE.run
+    dv.setFloat32(p + RUN.rect + 8, 40, true)
+    dv.setFloat32(p + RUN.rect + 12, h, true)
+    dv.setUint32(p + RUN.byteOff, 0, true)
+    dv.setUint32(p + RUN.byteLen, enc.length, true)
+    dv.setUint16(p + RUN.sizeMilli, 16 * 16, true)
+    dv.setUint8(p + RUN.align, alignByte)
+  }
+  const decoded = readRuns(buf, 256, 2, 0, enc.length)
+  assert.deepEqual(decoded.map(r => [r.align, r.trimCap]), [[0, false], [1, true]])
+  const singleCtx = mkWrapCtx(10)
+  labels(singleCtx.ctx, [
+    ...decoded,
+    mkRun({ text: 'hello world', size: 10, scaleY: 5, w: 40, h: 100, y: 0 }),
+  ], 200, 200, 1)
+  assert.deepEqual(singleCtx.ops.map(o => [o.text, o.argCount]), [
+    ['hello world', 3],
+    ['hello world', 3],
+    ['hello world', 3],
+  ])
+
+  // Explicit newlines preserve blank lines; lines beyond box height stop cleanly.
+  const nlCtx = mkWrapCtx(10)
+  labels(nlCtx.ctx, [mkRun({ text: 'a\n\nb\nc\nd', w: 100, h: 64, y: 0 })], 200, 200, 1)
+  assert.deepEqual(nlCtx.ops.map(o => [o.text, o.y]), [
+    ['a', 8],
+    ['b', 40],
+    ['c', 56],
+  ])
+
+  // Overlong words break mid-word without losing characters, and narrow boxes still emit 1 unit per line.
+  const lwCtx = mkWrapCtx(10)
+  labels(lwCtx.ctx, [mkRun({ text: 'abcdefghij', w: 40, h: 64, y: 0 })], 200, 200, 1)
+  assert.deepEqual(lwCtx.ops.map(o => o.text), ['abcd', 'efgh', 'ij'])
+  const tinyCtx = mkWrapCtx(10)
+  labels(tinyCtx.ctx, [mkRun({ text: 'ab', w: 2, h: 64, y: 0 })], 200, 200, 1)
+  assert.deepEqual(tinyCtx.ops.map(o => o.text), ['a', 'b'])
+
+  // Surrogate pairs / emoji modifiers are kept intact when breaking an overlong word.
+  const emojiCtx = makeFakeCtx()
+  emojiCtx.ctx.measureText = s => ({ width: [...new Intl.Segmenter('und', { granularity: 'grapheme' }).segment(s)].length * 20 })
+  labels(emojiCtx.ctx, [mkRun({ text: '👋🏽ok', w: 20, h: 64, y: 0 })], 200, 200, 1)
+  assert.deepEqual(emojiCtx.ops.map(o => o.text), ['👋🏽', 'o', 'k'])
+
+  // Wrapped runs with scaleY !== 1 scale each line independently without stacking transforms.
+  const syWrapCtx = mkWrapCtx(10)
+  labels(syWrapCtx.ctx, [mkRun({ text: 'aa bb', size: 13, scaleY: 2, w: 25, h: 100, y: 0 })], 200, 200, 1)
+  assert.deepEqual(syWrapCtx.ops.map(o => [o.text, o.ctm]), [
+    ['aa', [1, 0, 0, 2, 0, 16]],
+    ['bb', [1, 0, 0, 2, 0, 48]],
+  ])
+  assert.equal(syWrapCtx.saves, syWrapCtx.restores)
+
+  // Parent bounds skip wrapped lines above/below the clip window and stop wrapping past the bottom edge.
+  const measured = []
+  const clipCtx = makeFakeCtx()
+  clipCtx.ctx.measureText = s => { measured.push(s); return { width: [...s].length * 10 } }
+  const manyLines = Array.from({ length: 50 }, (_, i) => `l${i}`).join('\n')
+  labels(clipCtx.ctx, [mkRun({ text: manyLines, w: 100, h: 800, y: 0, bounds: [0, 20, 200, 20] })], 200, 200, 1)
+  assert.deepEqual(clipCtx.ops.map(o => o.text), ['l1', 'l2'])
+  assert.ok(measured.length <= 4, `expected clip-capped wrapping, measured ${measured.length}`)
+
+  // Heights in the (2.2, 32/13) gap keep line 2; f32 rounding at 3 lines does not emit line 4; CRLF strips \r.
+  const gapCtx = mkWrapCtx(10)
+  labels(gapCtx.ctx, [mkRun({ text: 'hello world', size: 13, w: 60, h: 30, y: 0 })], 200, 200, 1)
+  assert.deepEqual(gapCtx.ops.map(o => o.text), ['hello', 'world'])
+  const gap20Ctx = mkWrapCtx(10)
+  labels(gap20Ctx.ctx, [mkRun({ text: 'hello world', size: 20, w: 60, h: 48, y: 0 })], 200, 200, 1)
+  assert.deepEqual(gap20Ctx.ops.map(o => o.text), ['hello', 'world'])
+  const roundCtx = mkWrapCtx(10)
+  labels(roundCtx.ctx, [mkRun({ text: 'a\nb\nc\nd', size: 13, w: 60, h: 48.0001, y: 0 })], 200, 200, 1)
+  assert.deepEqual(roundCtx.ops.map(o => o.text), ['a', 'b', 'c'])
+  const crlfCtx = mkWrapCtx(10)
+  labels(crlfCtx.ctx, [mkRun({ text: 'a\r\nb', size: 13, w: 60, h: 64, y: 0 })], 200, 200, 1)
+  assert.deepEqual(crlfCtx.ops.map(o => o.text), ['a', 'b'])
+
+  // Galloping search breaks a huge unbroken token without scanning the whole word per line.
+  let longMeasureChars = 0
+  const longCtx = makeFakeCtx()
+  longCtx.ctx.measureText = s => { longMeasureChars += s.length; return { width: s.length * 10 } }
+  labels(longCtx.ctx, [mkRun({ text: 'a'.repeat(4000), size: 13, w: 40, h: 64, y: 0 })], 200, 200, 1)
+  assert.deepEqual(longCtx.ops.map(o => o.text), ['aaaa', 'aaaa', 'aaaa', 'aaaa'])
+  assert.ok(longMeasureChars < 4000 + 2000, `expected sub-quadratic measurement, saw ${longMeasureChars} chars`)
 }
 
 console.log('window_render_test: ok')

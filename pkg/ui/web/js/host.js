@@ -274,7 +274,7 @@ function frameDigest(frame) {
       mixF32(r.x); mixF32(r.y); mixF32(r.w); mixF32(r.h)
       if (r.bounds) { mix(1); mixF32(r.bounds[0]); mixF32(r.bounds[1]); mixF32(r.bounds[2]); mixF32(r.bounds[3]) } else mix(0)
       if (r.radii) { mix(1); mixF32(r.radii[0]); mixF32(r.radii[1]); mixF32(r.radii[2]); mixF32(r.radii[3]) } else mix(0)
-      mixF32(r.size); mix(r.face); mix(r.align); mix(r.overlay ? 1 : 0)
+      mixF32(r.size); mix(r.face); mix(r.align); mix(r.trimCap ? 1 : 0); mix(r.overlay ? 1 : 0)
       mixStr(r.ink); mixStr(r.text)
     }
   }
