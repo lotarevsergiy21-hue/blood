@@ -9208,4 +9208,75 @@ function makeMockWindow() {
   }
 }
 
+// 46. captureScroll lets programmatic focus move from root/body to a Blood control, sparing external controls (#2889).
+{
+  const { doc, root, makeEl } = makeMockDom()
+  const html = makeEl('html')
+  const body = makeEl('body')
+  const surface = makeEl('div', 'surface')
+  const access = makeEl('div', 'access')
+  const extBtn = makeEl('button', 'ext')
+  const extDiv = makeEl('div', 'ext-div')
+  surface.appendChild(access)
+  body.appendChild(surface)
+  body.appendChild(extBtn)
+  body.appendChild(extDiv)
+  html.appendChild(body)
+  root.appendChild(html)
+  doc.documentElement = html
+  doc.body = body
+  const origDoc = globalThis.document
+  globalThis.document = doc
+  try {
+    const controls = [
+      { id: 1n, role: ROLE.textField, flags: 0, value: '', name: 'Search', posInSet: 0, setSize: 0, rect: [0, 0, 120, 30] },
+    ]
+    const frame = focus => ({ ring: false, focus, focusRev: 0n, selection: [0, 0], controls, modal: false })
+
+    // Embedded default (captureScroll: false): body keeps focus.
+    const syncEmb = semantics(access, null, () => {}, () => true)
+    doc.activeElement = body
+    syncEmb(frame(0n), false)
+    syncEmb(frame(1n), false)
+    assert.equal(doc.activeElement, body)
+    syncEmb.destroy()
+    while (access.firstChild) access.firstChild.remove()
+
+    // Full-page (captureScroll: true): moves from body, documentElement, or null, never from external or interactive root.
+    const sent = []
+    const syncCap = semantics(access, null, (...a) => sent.push(a), () => true, null, { captureScroll: true })
+    syncCap(frame(0n), false)
+    const inp = access.children[0]
+    for (const rootEl of [body, html, null]) {
+      syncCap(frame(0n), false)
+      doc.activeElement = rootEl
+      sent.length = 0
+      syncCap(frame(1n), false)
+      assert.equal(doc.activeElement, inp)
+      assert.deepEqual(sent, [])
+    }
+    // Unchanged focus does not yank back if focus later rests on body.
+    doc.activeElement = body
+    syncCap(frame(1n), false)
+    assert.equal(doc.activeElement, body)
+    // External button, external div, and interactive body (tabindex="0") keep focus.
+    for (const outside of [extBtn, extDiv]) {
+      syncCap(frame(0n), false)
+      doc.activeElement = outside
+      syncCap(frame(1n), false)
+      assert.equal(doc.activeElement, outside)
+    }
+    body.setAttribute('tabindex', '0')
+    syncCap(frame(0n), false)
+    doc.activeElement = body
+    syncCap(frame(1n), false)
+    assert.equal(doc.activeElement, body)
+    body.removeAttribute('tabindex')
+    syncCap.destroy()
+  } finally {
+    if (origDoc === undefined) delete globalThis.document
+    else globalThis.document = origDoc
+  }
+}
+
 console.log('window_render_test: ok')

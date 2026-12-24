@@ -206,6 +206,11 @@ const clampI32 = v => v > 0x7fffffff ? 0x7fffffff : v < -0x80000000 ? -0x8000000
 const isInputElement = node => !!node && (typeof HTMLInputElement !== 'undefined' ? node instanceof HTMLInputElement : node.tagName === 'INPUT')
 const isEditableTarget = node => isInputElement(node) || (!!node && (node.tagName === 'TEXTAREA' || !!node.isContentEditable))
 const isTextTarget = node => isEditableTarget(node) || (!!node && node.tagName === 'SELECT')
+const isRootTarget = node => !node
+  || (typeof window !== 'undefined' && node === window)
+  || (typeof document !== 'undefined' && (
+    node === document || node === document.body || node === document.documentElement
+  ))
 const INTERACTIVE_SELECTOR = 'a,button,summary,details,input,textarea,select,[contenteditable]:not([contenteditable="false"]),[tabindex]:not([tabindex="-1"])'
 const INTERACTIVE_TAGS = new Set(['A', 'BUTTON', 'SUMMARY', 'DETAILS', 'INPUT', 'TEXTAREA', 'SELECT'])
 const isInteractiveOutside = node => {
@@ -311,7 +316,8 @@ const keyCode = key => key === 'Enter' ? 13
 // The DOM is a keyboard and accessibility surface split between base (`#access`) and overlay
 // (`#access-overlay`) containers. Pointer hits are resolved inside Window.input, even when
 // controls cross in the middle of a spring.
-export function semantics(access, accessOverlay, send, commit, getPointerMode = null) {
+export function semantics(access, accessOverlay, send, commit, getPointerMode = null, opts = null) {
+  const captureScroll = !!opts?.captureScroll
   const containers = accessOverlay ? [access, accessOverlay] : [access]
   const nodes = new Map()
   const pendingMoves = new Map()
@@ -768,7 +774,9 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
           focusOverlayFallback()
         }
       } else if (!effectiveComposing) {
-        if (targetUsable && syncedFocus !== nextFocus && activeWasOwned) {
+        const canClaimFocus = activeWasOwned
+          || (captureScroll && isRootTarget(active) && !isInteractiveOutside(active))
+        if (targetUsable && syncedFocus !== nextFocus && canClaimFocus) {
           if (document.activeElement !== target) focusDom(target)
           syncedFocus = nextFocus
         } else if (targetUsable && document.activeElement === target) {
@@ -1099,7 +1107,7 @@ export async function start(opts = {}) {
         failRuntime(err)
         return false
       }
-    }, () => lastInputWasPointer)
+    }, () => lastInputWasPointer, { captureScroll })
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
     const onPointerUp = e => {
@@ -1171,9 +1179,6 @@ export async function start(opts = {}) {
       if ((dx === 0 && dy === 0) || (sx === 0 && sy === 0)) return
       if (dispatchScroll(readPoint(e), sx, sy)) e.preventDefault()
     }, { passive: false })
-    const isRootTarget = node => !node || node === window || node === document
-      || (document.body != null && node === document.body)
-      || (document.documentElement != null && node === document.documentElement)
     const inSurface = node => !!node && (surface.contains(node) || access.contains(node) || accessOverlay.contains(node))
     listen(window, 'keydown', e => {
       if (tornDown || ui.dead) return
