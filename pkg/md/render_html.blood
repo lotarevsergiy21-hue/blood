@@ -291,14 +291,27 @@ priv fn html_auto(mut o: Out, url: [u8], kind: AutoKind, opts: Options, inside: 
 
 @inline @overflow(wrap)
 priv fn htm_inline_with_probe(mut o: Out, s: [u8], probe: u64, opts: Options, mut sc: InlScratch) {
-    let min_st: u64 = auto_probe_min_start(s, 0u64, probe)
-    if min_st > 0u64 {
-        let hit: u64 = inl_special_at_b(s, 0u64, min_st)
-        if hit < min_st && (s[hit] == '[' || s[hit] == 96u8 || (s[hit] == '!' && hit + 1u64 < s.len && s[hit + 1u64] == '[')) {
-            inl_parse_rest_probe(s, 0u64, hit, probe, mut sc); htm_emit_parsed(mut o, s, opts, mut sc); return
+    let has_at = std.bytes.find_byte(s, probe, s.len(), '@') < s.len()
+    let emails: EmailScan = if has_at { .Scan } else { .Skip }
+    let min_st = auto_probe_min_start(s, 0, probe)
+    if min_st > 0 {
+        let hit = inl_special_at_b(s, 0, min_st)
+        if hit < min_st && (s[hit] == '[' || s[hit] == 96
+            || (s[hit] == '!' && hit + 1 < s.len() && s[hit + 1] == '['))
+        {
+            inl_parse_rest_probe(s, 0, hit, probe, emails, mut sc)
+            htm_emit_parsed(mut o, s, opts, mut sc)
+            return
         }
     }
-    htm_inline_with_bare(mut o, s, bare_next_from(s, 0u64, probe), opts, mut sc)
+    let bare = bare_next_from(s, 0, probe)
+    if has_at {
+        let first_hit = inl_special_at_b(s, 0, auto_start(bare, s.len()))
+        inl_parse_rest_ex(s, 0, first_hit, bare, INL_NONE, .Scan, mut sc)
+        htm_emit_parsed(mut o, s, opts, mut sc)
+        return
+    }
+    htm_inline_with_bare(mut o, s, bare, opts, mut sc)
 }
 
 /// Plain text and code spans before the first structural marker need

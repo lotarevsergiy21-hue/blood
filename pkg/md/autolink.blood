@@ -293,10 +293,23 @@ priv fn auto_probe(s: [u8], from: u64) -> u64 {
     i
 }
 
+/// True when `st` is immediately preceded by an intraword underscore run (so `www.` or a scheme
+/// cannot split an enclosing email domain such as `me@a.b_www.c.d`, while keeping `._www.c.d`).
+/// Because `www.` stays lexical, unmatched `me@a.b._www.c.d` and `_me@a.b_www.c.d_` still split
+/// at `www.` until bare URL scanning is also deferred.
+@inline
+priv fn has_intraword_under(s: [u8], from: u64, st: u64) -> bool {
+    if st < from + 2 || s[st - 1] != '_' { return false }
+    let u = st - 1
+    while u > from && s[u] == '_' { u -= 1 }
+    std.text.is_ascii_alnum(s[u])
+}
+
 @overflow(wrap)
 priv fn bare_next_from(s: [u8], from: u64, first_t: u64) -> AutoHit {
     let i = first_t
     let skip_www = from
+    let email_end = from
     let first = true
     while i < s.len {
         let t = if first { first = false; i } else { auto_probe(s, i) }
@@ -306,8 +319,10 @@ priv fn bare_next_from(s: [u8], from: u64, first_t: u64) -> AutoHit {
         let host = t
         let kind = AutoKind.Www
         if s[t] == '@' {
+            // Email autolinks are emitted after emphasis and bracket resolution; record only the
+            // domain end so an intraword `_www.` inside an email domain is not split early.
             let hit = auto_email_at(s, t, from)
-            if auto_is_some(hit) { return hit }
+            if auto_is_some(hit) && auto_end(hit) > email_end { email_end = auto_end(hit) }
             continue
         }
         if s[t] == ':' {
@@ -320,6 +335,8 @@ priv fn bare_next_from(s: [u8], from: u64, first_t: u64) -> AutoHit {
             if t + 4 > s.len || s[t + 1] != 'w' || s[t + 2] != 'w' || s[t + 3] != '.' { continue }
             host = t + 4
         }
+        // Skip before auto_domain so repeated `b_www.` inside one email domain stays O(N).
+        if st < email_end && has_intraword_under(s, from, st) { continue }
         let (end, valid) = auto_domain(s, host, kind)
         if valid { return auto_pack(kind, st, end) }
         skip_www = end

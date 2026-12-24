@@ -135,6 +135,7 @@ priv struct Delim {
     priv ch: u8
     priv can_open: bool
     priv can_close: bool
+    priv at: u64
     priv orig_len: u64
     priv literal: u64
     priv opens_head: u64
@@ -220,6 +221,7 @@ priv struct InlScratch {
     priv brackets: Vec<Bracket>
     priv links: Vec<Link>
     priv toks: Vec<Tok>
+    priv auto_toks: Vec<Tok>
     priv delims: Vec<Delim>
     priv tags: Vec<TagNode>
     priv dstack: DStack
@@ -231,6 +233,7 @@ priv fn inl_scratch_new() -> InlScratch {
     InlScratch {
         flavor: .Document, refs: ref_book_new(), brackets: [], links: [],
         toks: [],
+        auto_toks: [],
         delims: [],
         tags: [],
         dstack: dstack_new(),
@@ -257,28 +260,220 @@ priv fn angle_at(s: [u8], at: u64, flavor: Flavor) -> AutoHit {
     auto_pack(kind, st, en)
 }
 
+/// Whether the post-resolution inline pass should scan text spans for GFM email autolinks.
+@derive(Copy)
+priv enum EmailScan {
+    Skip
+    Scan
+}
+
+@derive(Copy)
+priv enum TokRewrite {
+    Original
+    Rewriting
+}
+
+@derive(Copy)
+priv struct EmailRun {
+    priv st: u64 = 0
+    priv en: u64 = 0
+    priv first_tok: u64 = 0
+    priv lead_delim: Option<u64> = .None
+}
+
+@cold
+priv fn flush_email_run(
+    sb: [u8],
+    run: EmailRun,
+    tok_end: u64,
+    tail_delim: Option<u64>,
+    mut state: TokRewrite,
+    mut sc: InlScratch,
+) {
+    if run.en > run.st {
+        let bounded = sb[0..run.en]
+        let cur = run.st
+        let scan = run.st
+        let matched = false
+        while scan < run.en {
+            let mail = std.bytes.find_byte(sb, scan, run.en, '@')
+            if mail >= run.en { break }
+            let hit = auto_email_at(bounded, mail, cur)
+            if auto_is_some(hit) {
+                if !matched {
+                    matched = true
+                    if state is .Original {
+                        sc.auto_toks.clear()
+                        sc.auto_toks.reserve(sc.toks.len() + 2)
+                        for k in 0..run.first_tok { sc.auto_toks.push(sc.toks[k]) }
+                        state = .Rewriting
+                    }
+                    if run.lead_delim is .Some(ls) { sc.delims[ls].literal = 0 }
+                    if tail_delim is .Some(ts) { sc.delims[ts].literal = 0 }
+                }
+                if hit.st > cur { sc.auto_toks.push(.TextSrc { st: cur, en: hit.st }) }
+                sc.auto_toks.push(tok_autolink(hit))
+                cur = auto_end(hit)
+                scan = cur
+            } else {
+                scan = mail + 1
+            }
+        }
+        if matched {
+            if cur < run.en { sc.auto_toks.push(.TextSrc { st: cur, en: run.en }) }
+            return
+        }
+    }
+    if state is .Rewriting {
+        for k in run.first_tok..tok_end { sc.auto_toks.push(sc.toks[k]) }
+    }
+}
+
+@cold
+priv fn push_email_span(
+    sb: [u8],
+    st: u64,
+    en: u64,
+    ti: u64,
+    mut run: EmailRun,
+    mut state: TokRewrite,
+    mut sc: InlScratch,
+) {
+    if run.en == run.st {
+        run = EmailRun { st, en, first_tok: run.first_tok, lead_delim: .None }
+    } else if st == run.en {
+        run.en = en
+    } else {
+        flush_email_run(sb, run, ti, .None, mut state, mut sc)
+        run = EmailRun { st, en, first_tok: ti, lead_delim: .None }
+    }
+}
+
+@cold
+priv fn finish_email_barrier(
+    sb: [u8],
+    tok: Tok,
+    ti: u64,
+    mut run: EmailRun,
+    mut state: TokRewrite,
+    mut sc: InlScratch,
+) {
+    flush_email_run(sb, run, ti, .None, mut state, mut sc)
+    if state is .Rewriting { sc.auto_toks.push(tok) }
+    run = EmailRun { st: 0, en: 0, first_tok: ti + 1, lead_delim: .None }
+}
+
+/// Recognizes GFM extended email and `mailto:`/`xmpp:` autolinks over resolved contiguous source
+/// text outside completed links (GFM §6.9), merging leftover literal underscores only across
+/// tag-free boundaries.
+@cold
+priv fn inl_link_emails(sb: [u8], mut sc: InlScratch) {
+    let tlen = sc.toks.len()
+    let state: TokRewrite = .Original
+    let link_depth: u64 = 0
+    let run = EmailRun {}
+    for ti in 0..tlen {
+        let tok = sc.toks[ti]
+        if link_depth > 0 {
+            if tok is .Open { slot } && sc.links[slot].kind is .Link { link_depth += 1 }
+            else if tok is .Close { slot } && sc.links[slot].kind is .Link { link_depth -= 1 }
+            if state is .Rewriting { sc.auto_toks.push(tok) }
+            run.first_tok = ti + 1
+            continue
+        }
+        match tok {
+            .TextSrc { st, en } => {
+                if en > st { push_email_span(sb, st, en, ti, mut run, mut state, mut sc) }
+            }
+            .Delim { slot } => {
+                let d = sc.delims[slot]
+                let no_close = d.closes_head == INL_NONE
+                let no_open = d.opens_head == INL_NONE
+                if d.ch == '_' && no_close && no_open && d.literal > 0 {
+                    let en = d.at + d.literal
+                    push_email_span(sb, d.at, en, ti, mut run, mut state, mut sc)
+                } else if d.ch == '_' && no_close && !no_open && d.literal > 0 {
+                    // Leftover literal underscores emit before opening tags.
+                    let en = d.at + d.literal
+                    push_email_span(sb, d.at, en, ti, mut run, mut state, mut sc)
+                    flush_email_run(sb, run, ti, .Some(slot), mut state, mut sc)
+                    if state is .Rewriting { sc.auto_toks.push(tok) }
+                    run = EmailRun { st: 0, en: 0, first_tok: ti + 1, lead_delim: .None }
+                } else if d.ch == '_' && !no_close && no_open && d.literal > 0 {
+                    // Leftover literal underscores emit after closing tags.
+                    finish_email_barrier(sb, tok, ti, mut run, mut state, mut sc)
+                    let st = d.at + d.orig_len - d.literal
+                    let en = d.at + d.orig_len
+                    run = EmailRun { st, en, first_tok: ti + 1, lead_delim: .Some(slot) }
+                } else {
+                    finish_email_barrier(sb, tok, ti, mut run, mut state, mut sc)
+                }
+            }
+            .Open { slot } => {
+                finish_email_barrier(sb, tok, ti, mut run, mut state, mut sc)
+                if sc.links[slot].kind is .Link { link_depth += 1 }
+            }
+            .Close | .TextPool | .Code | .Html | .AutoUri | .AutoUriPool | .AutoEmail
+            | .AutoAddr | .AutoWww | .Break => {
+                finish_email_barrier(sb, tok, ti, mut run, mut state, mut sc)
+            }
+        }
+    }
+    if link_depth == 0 { flush_email_run(sb, run, tlen, .None, mut state, mut sc) }
+    if state is .Rewriting {
+        let prev = std.mem.replace<Vec<Tok>>(mut sc.toks, Vec.new())
+        sc.toks = std.mem.replace<Vec<Tok>>(mut sc.auto_toks, move prev)
+    }
+}
+
 /// One lexical pass. Code, HTML and angle autolinks consume their whole spans
 /// before brackets get a chance to close. A second pass over tokens, not
 /// source bytes, resolves emphasis in each successful link's scope.
 @overflow(wrap)
 priv fn inl_parse_into(sb: [u8], mut sc: InlScratch) -> bool {
-    let bare: AutoHit = if sc.flavor is .Gfm { bare_next(sb, 0) } else { AUTO_NONE }
-    let first_hit = inl_special_at_b(sb, 0, auto_start(bare, sb.len))
-    if first_hit == sb.len { return false }
-    inl_parse_rest(sb, 0, first_hit, bare, mut sc)
+    if sc.flavor is .Gfm {
+        let probe = auto_probe(sb, 0)
+        if probe < sb.len() {
+            let bare = bare_next_from(sb, 0, probe)
+            let has_at = std.bytes.find_byte(sb, probe, sb.len(), '@') < sb.len()
+            let first_hit = inl_special_at_b(sb, 0, auto_start(bare, sb.len()))
+            if first_hit == sb.len() && !has_at { return false }
+            let emails: EmailScan = if has_at { .Scan } else { .Skip }
+            inl_parse_rest_ex(sb, 0, first_hit, bare, INL_NONE, emails, mut sc)
+            return true
+        }
+    }
+    let first_hit = inl_special_at_b(sb, 0, sb.len())
+    if first_hit == sb.len() { return false }
+    inl_parse_rest(sb, 0, first_hit, AUTO_NONE, mut sc)
     true
 }
 
 /// Keep the complete source: delimiter flanking at the start of the
 /// remaining text still depends on the byte before it.
 @inline(always)
-priv fn inl_parse_rest_probe(sb: [u8], from: u64, first_hit: u64, probe: u64, mut sc: InlScratch) { inl_parse_rest_ex(sb, from, first_hit, AUTO_NONE, probe, mut sc) }
+priv fn inl_parse_rest_probe(
+    sb: [u8], from: u64, first_hit: u64, probe: u64, emails: EmailScan, mut sc: InlScratch,
+) {
+    inl_parse_rest_ex(sb, from, first_hit, AUTO_NONE, probe, emails, mut sc)
+}
 
 @inline(always)
-priv fn inl_parse_rest(sb: [u8], from: u64, first_hit: u64, initial: AutoHit, mut sc: InlScratch) { inl_parse_rest_ex(sb, from, first_hit, initial, INL_NONE, mut sc) }
+priv fn inl_parse_rest(sb: [u8], from: u64, first_hit: u64, initial: AutoHit, mut sc: InlScratch) {
+    inl_parse_rest_ex(sb, from, first_hit, initial, INL_NONE, .Skip, mut sc)
+}
 
 @overflow(wrap)
-priv fn inl_parse_rest_ex(sb: [u8], from: u64, first_hit: u64, initial: AutoHit, init_probe: u64, mut sc: InlScratch) {
+priv fn inl_parse_rest_ex(
+    sb: [u8],
+    from: u64,
+    first_hit: u64,
+    initial: AutoHit,
+    init_probe: u64,
+    emails: EmailScan,
+    mut sc: InlScratch,
+) {
+    let scan_emails = emails is .Scan
     let slen = sb.len
     let bare = initial
     let probe: u64 = init_probe
@@ -325,7 +520,10 @@ priv fn inl_parse_rest_ex(sb: [u8], from: u64, first_hit: u64, initial: AutoHit,
                 if nb == 10u8 {
                     tr_flush(mut tr, mut sc.toks); sc.toks.push(Tok.Break { kind: BreakKind.Hard }); i = i + 2u64
                 } else if inl_punct(nb) {
-                    tr_push_byte(mut tr, mut sc.pool, sb, nb); i = i + 2u64
+                    if scan_emails { tr_flush(mut tr, mut sc.toks) }
+                    tr_push_byte(mut tr, mut sc.pool, sb, nb)
+                    if scan_emails { tr_flush(mut tr, mut sc.toks) }
+                    i = i + 2
                 } else {
                     tr_push_src(mut tr, mut sc.pool, sb, i, i + 1u64); i = i + 1u64
                 }
@@ -354,7 +552,10 @@ priv fn inl_parse_rest_ex(sb: [u8], from: u64, first_hit: u64, initial: AutoHit,
             } else {
                 tr_flush(mut tr, mut sc.toks)
                 let slot: u64 = sc.delims.len()
-                sc.delims.push(Delim { ch: b, orig_len: n, literal: n, can_open, can_close, opens_head: INL_NONE, closes_head: INL_NONE, closes_tail: INL_NONE })
+                sc.delims.push(Delim {
+                    ch: b, at: i, orig_len: n, literal: n, can_open, can_close,
+                    opens_head: INL_NONE, closes_head: INL_NONE, closes_tail: INL_NONE,
+                })
                 sc.toks.push(Tok.Delim { slot })
             }
             i = i + n
@@ -388,10 +589,12 @@ priv fn inl_parse_rest_ex(sb: [u8], from: u64, first_hit: u64, initial: AutoHit,
             i += 1
         } else if b == 38u8 {
             let (next, e) = entity_lookup(sb, i)
-            if next != 0u64 {
+            if next != 0 {
+                if scan_emails { tr_flush(mut tr, mut sc.toks) }
                 let pst: u64 = tr_open_pool(mut tr, mut sc.pool, sb)
                 entity_push(mut sc.pool, e)
                 tr = TextRun.Pool { st: pst, en: out_len(sc.pool) }
+                if scan_emails { tr_flush(mut tr, mut sc.toks) }
                 i = next
             } else {
                 // Not a reference: the `&` and the plain run after it stay one text run.
@@ -428,6 +631,7 @@ priv fn inl_parse_rest_ex(sb: [u8], from: u64, first_hit: u64, initial: AutoHit,
             inl_resolve_delims(sc.toks.view_of(), mut sc.delims, mut sc.tags, mut sc.dstack)
         }
     }
+    if scan_emails { inl_link_emails(sb, mut sc) }
 }
 
 priv fn parse_inlines_with(mut inl: InlScratch, mut scratch: Out, text: [u8], emit: Inline -> ()) {

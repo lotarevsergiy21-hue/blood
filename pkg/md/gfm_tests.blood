@@ -297,3 +297,101 @@ test "wave-2 HTML escaping, code info, bare links, autolink colons, refs, and de
     let def_doc = "[later]\n\n## Title\n\n\x60\x60\x60\n   \x60\x60\n\x60\x60\x60 trail\n    \x60\x60\x60\n   \x60\x60\x60\n\n~~~\nbody\n~~~~\n\n\x60\x60\x60bad \x60tick\x60\n\n[later]: https://e.co/l\n"
     assert github(def_doc) == "<p><a href=\"https://e.co/l\">later</a></p>\n<h2>Title</h2>\n<pre><code>   \x60\x60\n\x60\x60\x60 trail\n    \x60\x60\x60\n</code></pre>\n<pre><code>body\n</code></pre>\n<p>\x60\x60\x60bad <code>tick</code></p>\n"
 }
+
+test "GFM email autolinks resolve after emphasis and unmatched brackets" {
+    let link = "<a href=\"mailto:me@example.com\">me@example.com</a>"
+
+    // Underscore emphasis and unmatched brackets.
+    assert github("Contact _me@example.com_ today.") == "<p>Contact <em>${link}</em> today.</p>\n"
+    assert github("Contact [me@example.com] today.") == "<p>Contact [${link}] today.</p>\n"
+    assert github("_me@example.com now_") == "<p><em>${link} now</em></p>\n"
+    assert github("__me@example.com__") == "<p><strong>${link}</strong></p>\n"
+    assert github("__me@example.com_") == "<p>_<em>${link}</em></p>\n"
+    assert github("_me@example.com__") == "<p><em>${link}</em>_</p>\n"
+    assert github("___me@example.com___") == "<p><em><strong>${link}</strong></em></p>\n"
+    assert github("(_me@example.com_.)") == "<p>(<em>${link}</em>.)</p>\n"
+    assert github("_me@example.com._") == "<p><em>${link}.</em></p>\n"
+    assert github("_foo_bar@example.com_") ==
+        "<p><em><a href=\"mailto:foo_bar@example.com\">foo_bar@example.com</a></em></p>\n"
+    assert github("_me@example.com_ _now_") == "<p><em>${link}</em> <em>now</em></p>\n"
+    assert github("_me@example.com_.") == "<p><em>${link}</em>.</p>\n"
+    assert github("_[me@example.com]_") == "<p><em>[${link}]</em></p>\n"
+    assert github("[_me@example.com_]") == "<p>[<em>${link}</em>]</p>\n"
+    assert github("[unclosed me@example.com") == "<p>[unclosed ${link}</p>\n"
+    assert github("[me@example.com][missing]") == "<p>[${link}][missing]</p>\n"
+    assert github("[[me@example.com]]") == "<p>[[${link}]]</p>\n"
+    assert github("[me@example.com] (note)") == "<p>[${link}] (note)</p>\n"
+
+    // Unmatched underscores remain part of the contiguous text span.
+    assert github("_me@example.com") ==
+        "<p><a href=\"mailto:_me@example.com\">_me@example.com</a></p>\n"
+    assert github("me@example.com_") == "<p>me@example.com_</p>\n"
+    assert github("(_a__@b.c") == "<p>(<em>a</em><a href=\"mailto:_@b.c\">_@b.c</a></p>\n"
+    assert github("a@b.c!__d_") == "<p><a href=\"mailto:a@b.c\">a@b.c</a>!_<em>d</em></p>\n"
+    assert github("a@b.c.__d_") == "<p>a@b.c._<em>d</em></p>\n"
+    assert github("(_a__@b.c!__d_") ==
+        "<p>(<em>a</em><a href=\"mailto:_@b.c\">_@b.c</a>!_<em>d</em></p>\n"
+    assert github("a@b@c.d a@b.c,d@e.f") ==
+        "<p>a@<a href=\"mailto:b@c.d\">b@c.d</a> "
+        .concat("<a href=\"mailto:a@b.c\">a@b.c</a>,<a href=\"mailto:d@e.f\">d@e.f</a></p>\n")
+
+    // Explicit mailto: and xmpp: schemes around emphasis and brackets.
+    assert github("_mailto:me@example.com_") ==
+        "<p><em><a href=\"mailto:me@example.com\">mailto:me@example.com</a></em></p>\n"
+    assert github("mailto:_me@example.com_") == "<p>mailto:<em>${link}</em></p>\n"
+    assert github("mailto:_me@example.com") ==
+        "<p><a href=\"mailto:_me@example.com\">mailto:_me@example.com</a></p>\n"
+    assert github("[mailto:me@example.com]") ==
+        "<p>[<a href=\"mailto:me@example.com\">mailto:me@example.com</a>]</p>\n"
+    assert github("_xmpp:a@b.c/r_") ==
+        "<p><em><a href=\"xmpp:a@b.c/r\">xmpp:a@b.c/r</a></em></p>\n"
+
+    // Completed links suppress email autolinking; images preserve alt text.
+    assert github("[me@example.com](https://e.co)") ==
+        "<p><a href=\"https://e.co\">me@example.com</a></p>\n"
+    assert github("_[_me@example.com_](https://e.co)_") ==
+        "<p><em><a href=\"https://e.co\"><em>me@example.com</em></a></em></p>\n"
+    assert github("[me@example.com][r]\n\n[r]: https://e.co") ==
+        "<p><a href=\"https://e.co\">me@example.com</a></p>\n"
+    assert github("![me@example.com](https://e.co/a.png)") ==
+        "<p><img src=\"https://e.co/a.png\" alt=\"me@example.com\" /></p>\n"
+    assert github("[see ![x](u) me@example.com](v)") ==
+        "<p><a href=\"v\">see <img src=\"u\" alt=\"x\" /> me@example.com</a></p>\n"
+
+    // Entities and escapes stay isolated from verbatim bare email scanning.
+    assert github("a&amp;b me@example.com") == "<p>a&amp;b ${link}</p>\n"
+    assert github("a\\*b me@example.com") == "<p>a*b ${link}</p>\n"
+    assert github("a\\@example.com") == "<p>a@example.com</p>\n"
+    assert github("a&#64;example.com") == "<p>a@example.com</p>\n"
+    assert github("a&#64;example.com me@example.com") == "<p>a@example.com ${link}</p>\n"
+
+    // Intraword underscore before www. stays inside one email domain; table cells, ANSI,
+    // headings, and CommonMark/Document flavors stay consistent.
+    assert github("me@a.b_www.c.d") ==
+        "<p><a href=\"mailto:me@a.b_www.c.d\">me@a.b_www.c.d</a></p>\n"
+    assert github("| h |\n|---|\n| _me@example.com_ |\n| [me@example.com] |\n") ==
+        "<table>\n<thead>\n<tr>\n<th>h</th>\n</tr>\n</thead>\n<tbody>\n"
+        .concat("<tr>\n<td><em>${link}</em></td>\n</tr>\n")
+        .concat("<tr>\n<td>[${link}]</td>\n</tr>\n</tbody>\n</table>\n")
+    assert github("# _me@example.com_") == "<h1><em>${link}</em></h1>\n"
+    assert common("_me@example.com_ [me@example.com]") ==
+        "<p><em>me@example.com</em> [me@example.com]</p>\n"
+    assert to_html("_me@example.com_ [me@example.com]") ==
+        "<p><em>me@example.com</em> [me@example.com]</p>\n"
+    assert github("me@a.b._www.c.d x_") ==
+        "<p><a href=\"mailto:me@a.b\">me@a.b</a>."
+        .concat("<em><a href=\"http://www.c.d\">www.c.d</a> x</em></p>\n")
+    assert github("[x](https://a.b) _me@example.com_") ==
+        "<p><a href=\"https://a.b\">x</a> <em>${link}</em></p>\n"
+    let ansi_out = render_text("_me@example.com_ [me@example.com]", Renderer.ansi(80, .Gfm))
+    assert has(ansi_out, "\x1b[4mme@example.com\x1b[24m")
+    assert count(ansi_out, "me@example.com") == 2
+    let sample = "Contact _me@example.com_ and [me@example.com] today.\n"
+    let trace = stream_events_trace(sample, .Gfm, 1)
+    assert trace == stream_events_trace(sample, .Gfm, sample.len())
+    assert has(trace, "<em>,A(e,1):\"me@example.com\",</em>")
+    assert has(trace, "T:\" and [\",A(e,1):\"me@example.com\",T:\"] today.\"")
+    // Repeated intraword _www. inside one email domain stays linear.
+    let many_www = "me@a.${std.text.repeat("b_www.", 4000)}c.d"
+    assert github(many_www) == "<p><a href=\"mailto:${many_www}\">${many_www}</a></p>\n"
+}

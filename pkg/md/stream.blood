@@ -798,6 +798,7 @@ priv fn htm_scratch_reset(mut sc: HtmScratch) {
     sc.blk.inl.brackets.clear()
     sc.blk.inl.links.clear()
     sc.blk.inl.toks.clear()
+    sc.blk.inl.auto_toks.clear()
     sc.blk.inl.delims.clear()
     sc.blk.inl.tags.clear()
     dstack_clear(mut sc.blk.inl.dstack)
