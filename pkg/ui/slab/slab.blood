@@ -1192,6 +1192,8 @@ pub struct Laid {
     priv line_h: Vec<f32>
     priv memo: HostMemo
     priv cell_medium: bool = false
+    priv viewport_w: f32 = 0.0
+    priv viewport_h: f32 = 0.0
 }
 
 pub fn Laid.new(cap: u64) -> ui.engine.Laid {
@@ -1365,6 +1367,8 @@ pub struct Shown {
     bounds_settled: bool = false
     /// True when the committed layout used cell-based (terminal) metrics.
     priv cell_medium: bool = false
+    priv viewport_w: f32 = 0.0
+    priv viewport_h: f32 = 0.0
     /// Reserved simultaneous ghost capacity (`cap` live + `cap` ghosts = `2 * cap` rows).
     ghost_cap: u64
 }
@@ -1442,6 +1446,8 @@ pub fn Shown.clear(mut s: ui.engine.Shown) {
     s.scrolling = false
     s.bounds_settled = false
     s.cell_medium = false
+    s.viewport_w = 0.0
+    s.viewport_h = 0.0
     s.exiting_from = 0u32
     s.fade_exit_count = 0u64
 }

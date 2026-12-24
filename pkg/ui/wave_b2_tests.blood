@@ -1541,3 +1541,147 @@ test "surface triangle helpers and enclosing_node perform zero heap allocations"
         mut declaration, mut shown, mut sort_triangles, mut sort_nodes, mut builder,
     )
 }
+
+@derive(Copy, Eq)
+priv enum ModalEdgeMode { Full, Partial, OffscreenFull, OffscreenPartial }
+
+@derive(Copy)
+priv struct ModalEdgeState {
+    priv mode: ModalEdgeMode = .Full
+    priv hit: u64 = 0
+}
+
+priv fn modal_edge_draw(s: ModalEdgeState, mut v: ui.View<u64>) {
+    let top_h: f32 = match s.mode {
+        .Full | .Partial => 180.0
+        .OffscreenFull | .OffscreenPartial => 220.0
+    }
+    let modal_h: f32 = match s.mode {
+        .Full | .OffscreenFull => 200.0
+        .Partial | .OffscreenPartial => 190.0
+    }
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fill, .Fixed(top_h))
+            v.button_box("target", "Delete", .Fixed(100.0), .Fixed(40.0), ui.StyleId.none(), 7)
+        }
+        if modal_h >= 200.0 {
+            ui.kit.dialog(mut v, "dlg", true, "Confirm", .Dark, 99) { mut v =>
+                v.text("msg", "hello", ui.StyleId.none())
+            }
+        } else {
+            let scrim = v.style(ui.Style { overlay: true, blocks_input: true })
+            v.col("partial", ui.Box { w: .Fill, h: .Fixed(modal_h), style: scrim }) { mut _v =>
+            }
+        }
+    }
+}
+
+priv fn modal_edge_on(mut s: ModalEdgeState, move m: u64, move c: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    s.hit = m
+    move c
+}
+
+priv fn modal_edge_has_hit<Msg>(w: ui.Scene<Msg>, id: ui.Id) -> bool {
+    for h in w.slab.out.hits {
+        if h.id == id { break true }
+    } else {
+        false
+    }
+}
+
+priv enum ModalFieldMsg { Changed(str), Close }
+
+priv struct ModalFieldState {
+    priv open: bool = false
+    priv value: str = "init"
+}
+
+priv fn modal_field_draw(s: ModalFieldState, mut v: ui.View<ModalFieldMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("page", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fill, .Fixed(180.0))
+            let spec = ui.FieldSpec { w: .Fixed(120.0), h: .Fixed(40.0) }
+            v.field("note", "Note", s.value, spec) { move t => .Changed(move t) }
+        }
+        if s.open {
+            ui.kit.dialog(mut v, "dlg", true, "Confirm", .Dark, .Close) { mut v =>
+                v.text("msg", "hello", ui.StyleId.none())
+            }
+        }
+    }
+}
+
+priv fn modal_field_on(
+    mut s: ModalFieldState,
+    move m: ModalFieldMsg,
+    move c: ui.Cmds<ModalFieldMsg>,
+) -> ui.Cmds<ModalFieldMsg> {
+    match m {
+        .Changed(t) => { s.value = move t }
+        .Close => { s.open = false }
+    }
+    move c
+}
+
+test "full-window modal blocks edge-crossing and offscreen buttons while partial preserves them" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let target = ui.key("root").child("page").child("target")
+
+    // Full modal blocks a button crossing y = 200 (180..220).
+    let w_full = ui.Scene.open<u64>(64, 300.0, 200.0)
+    let s_full = ModalEdgeState { mode: .Full }
+    let _ = w_full.step_with(s_full, mut sh, text, modal_edge_draw)
+    let .Some(rect_full) = w_full.rect_of(target) else { assert false; return }
+    assert rect_full.y + rect_full.h > 200.0
+    assert w_full.a11y.node(target) is .None
+    assert !modal_edge_has_hit(w_full, target)
+    w_full.input_with(mut s_full, .Key { key: .Tab }, modal_edge_draw, modal_edge_on)
+    w_full.input_with(mut s_full, .Key { key: .Enter }, modal_edge_draw, modal_edge_on)
+    assert s_full.hit != 7
+
+    // Partial modal leaving y = 190..200 uncovered keeps the edge-crossing button reachable.
+    let w_part = ui.Scene.open<u64>(64, 300.0, 200.0)
+    let s_part = ModalEdgeState { mode: .Partial }
+    let _ = w_part.step_with(s_part, mut sh, text, modal_edge_draw)
+    w_part.input_with(mut s_part, .Key { key: .Tab }, modal_edge_draw, modal_edge_on)
+    w_part.input_with(mut s_part, .Key { key: .Enter }, modal_edge_draw, modal_edge_on)
+    assert s_part.hit == 7
+
+    // Offscreen button (220..260): blocked by a full modal, not by a partial modal.
+    let w_off = ui.Scene.open<u64>(64, 300.0, 200.0)
+    let s_off = ModalEdgeState { mode: .OffscreenFull }
+    let _ = w_off.step_with(s_off, mut sh, text, modal_edge_draw)
+    assert w_off.a11y.node(target) is .None
+    assert !modal_edge_has_hit(w_off, target)
+    w_off.input_with(mut s_off, .Key { key: .Tab }, modal_edge_draw, modal_edge_on)
+    w_off.input_with(mut s_off, .Key { key: .Enter }, modal_edge_draw, modal_edge_on)
+    assert s_off.hit != 7
+
+    let w_off_part = ui.Scene.open<u64>(64, 300.0, 200.0)
+    let s_off_part = ModalEdgeState { mode: .OffscreenPartial }
+    let _ = w_off_part.step_with(s_off_part, mut sh, text, modal_edge_draw)
+    w_off_part.input_with(mut s_off_part, .Key { key: .Tab }, modal_edge_draw, modal_edge_on)
+    w_off_part.input_with(mut s_off_part, .Key { key: .Enter }, modal_edge_draw, modal_edge_on)
+    assert s_off_part.hit == 7
+}
+
+test "full-window modal clears focus from a pre-focused field crossing the window edge" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let note = ui.key("root").child("page").child("note")
+    let w = ui.Scene.open<ModalFieldMsg>(64, 300.0, 200.0)
+    let s = ModalFieldState {}
+    let _ = w.step_with(s, mut sh, text, modal_field_draw)
+    w.input_with(mut s, .Focus { id: note }, modal_field_draw, modal_field_on)
+    let _ = w.step_with(s, mut sh, text, modal_field_draw)
+    assert w.eph.focus == note
+
+    s.open = true
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, text, modal_field_draw)
+    assert w.eph.focus.is_none()
+    w.input_with(mut s, .Commit { text: "leaked" }, modal_field_draw, modal_field_on)
+    assert s.value == "init"
+}
