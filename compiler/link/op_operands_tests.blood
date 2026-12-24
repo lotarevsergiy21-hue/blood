@@ -85,7 +85,7 @@ priv fn legacy_bir_op_operands(op: compiler.BirOp) -> Vec<compiler.OpOperand> {
         .Const | .Copy | .MathUnary | .CarryArith | .InterruptTake | .ContractBegin | .ContractEnd | .UnwindBegin | .UnwindEnd
         | .TraceFail | .MonotonicNs | .WallNs | .PerfCounter | .TestCheck | .TargetLinux | .SiteHere
         | .HostIo | .DropSlot | .TakeSlot | .StrConst | .StrLen | .StrSlice | .StrEq | .StrByte
-        | .StrConcat | .StrFromChar | .StrFromUtf8Unchecked | .LoadLe | .ArenaSave | .ArenaRestore
+        | .StrConcat | .StrFromChar | .StrFromUtf8Unchecked | .LoadLe | .PrefetchRead | .ArenaSave | .ArenaRestore
         | .ArenaEmptySlice | .RtLoadU8 | .RtLoadU64 | .RtStoreU8 | .RtStoreU64 | .RtMemcpy
         | .RtMemmove | .RtMemcmp | .RtAlloc | .RtFree | .RtFreeGuarded | .RtAtomicLoadU64 | .RtAtomicStoreU64
         | .RtAtomicAddI64 | .RtStateGet | .RtStateSet | .RtTrap | .RtStrParts | .RtJobParts
@@ -296,6 +296,7 @@ priv fn legacy_map_ids(bir_op: compiler.BirOp, maps: compiler.BirIdMap) -> compi
         .InterruptTake { dst } => .InterruptTake { dst: compiler.mapped_id(maps.regs, dst) }
         .CpuHas { dst, mask } => .CpuHas { dst: compiler.mapped_id(maps.regs, dst), mask: compiler.mapped_id(maps.regs, mask) }
         .BufPushWithinCap { dst, enum_hash, place, elem } => .BufPushWithinCap { dst: compiler.mapped_id(maps.regs, dst), enum_hash: compiler.mapped_id(maps.defs, enum_hash), place: legacy_mapped_place(maps, place), elem: compiler.mapped_id(maps.regs, elem) }
+        .PrefetchRead { bytes, at } => .PrefetchRead { bytes: compiler.mapped_id(maps.regs, bytes), at: compiler.mapped_id(maps.regs, at) }
     }
 }
 

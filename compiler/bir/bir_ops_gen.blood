@@ -224,6 +224,9 @@ pub enum BirOp {
     CpuHas { @compiler.BirIds(role: "reg", access: "def") dst: u32, @compiler.BirIds(role: "reg", access: "read") mask: u32 },
     /// Push `elem` (unconditionally moved, or a borrowed static `StrConst`/`StrSlice`) into `place` only when `len < cap`; yields `std.Result<(), T>` (`Ok(())` = 0, `Err(elem)` = 1) without growing or copying on write the target buffer (outer static projections still follow standard copy-on-write, tracked as `AllocReason.CowBufPlace`).
     BufPushWithinCap { @compiler.BirIds(role: "reg", access: "def") dst: u32, @compiler.BirIds(role: "layout") enum_hash: u32, @compiler.BirIds(access: "write") place: BirPlace, @compiler.BirIds(role: "reg", access: "read") elem: u32 },
+    /// Bounds-checked read-prefetch hint: `llvm.prefetch.p0` on the cache line holding `bytes[at]`
+    /// (read, high locality, data), a no-op when `at >= bytes.len`.
+    PrefetchRead { @compiler.BirIds(role: "reg", access: "read") bytes: u32, @compiler.BirIds(role: "reg", access: "read") at: u32 },
 }
 
 /// The two zeroed runtime singletons: one per process, one per thread.
@@ -282,7 +285,7 @@ pub fn bir_op_family(op: BirOp) -> BirOpFamily {
         | BirOp.ExtractEnumField | BirOp.ConstructRec | BirOp.TakeRec | BirOp.ReadRecTag | BirOp.LoadPlace | BirOp.StorePlace
         | BirOp.DropSlot | BirOp.TakeSlot | BirOp.CheckBounds | BirOp.SwapPlaces | BirOp.LendPlace => BirOpFamily.Aggregate,
         BirOp.StrConst | BirOp.StrLen | BirOp.StrSlice | BirOp.StrEq | BirOp.StrByte | BirOp.StrConcat
-        | BirOp.StrPush | BirOp.StrFromChar | BirOp.StrFromUtf8Unchecked | BirOp.LoadLe | BirOp.StoreLe | BirOp.VolatileZero | BirOp.SliceSub
+        | BirOp.StrPush | BirOp.StrFromChar | BirOp.StrFromUtf8Unchecked | BirOp.LoadLe | BirOp.StoreLe | BirOp.VolatileZero | BirOp.PrefetchRead | BirOp.SliceSub
         | BirOp.BufNew | BirOp.BufFilled | BirOp.BufLen | BirOp.BufGet | BirOp.BufSet | BirOp.BufPush | BirOp.BufPushWithinCap
         | BirOp.BufPop | BirOp.BufTruncate | BirOp.BufDropFrom | BirOp.BufCopyBytes | BirOp.BufGrowU8 | BirOp.BufSlice
         | BirOp.BufStrView | BirOp.BufIntoStr | BirOp.SliceLen | BirOp.ArenaSave | BirOp.ArenaRestore | BirOp.ArenaAllocSlice | BirOp.ArenaEmptySlice => BirOpFamily.Sequence,

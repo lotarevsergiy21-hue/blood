@@ -233,7 +233,7 @@ priv fn prep_op_disallowed(m: compiler.BirModule, memo: compiler.AbiMemo, f: com
         | .ArenaSave { .. } | .ArenaRestore { .. } | .ArenaAllocSlice { .. } | .ArenaEmptySlice { .. }
         | .Call { .. } | .MakeFn { .. } | .MakeStackFn { .. } | .CallFn { .. }
         | .AtomicFence { .. }
-        | .SwapPlaces { .. } | .LendPlace { .. } | .VolatileZero { .. } => Option.None,
+        | .SwapPlaces { .. } | .LendPlace { .. } | .VolatileZero { .. } | .PrefetchRead { .. } => Option.None,
     }
 }
 
