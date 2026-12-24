@@ -183,41 +183,84 @@ priv fn emit_multi_only_block(
     }
 }
 
-/// Emits `--vimgrep` output for a multiline block: one `path:line:col:first_line_text` row per submatch.
+/// Byte-offset anchor for a multiline `--vimgrep` row under `-b`.
+@derive(Copy)
+priv enum VimgrepOffset {
+    /// Start of the rendered physical line (matches ripgrep under `-r`).
+    LineStart,
+    /// Start of the raw submatch within the block (preserves existing non-`-r` behavior).
+    MatchStart,
+}
+
+/// Emits one `path:line:col:text` row per span in `subs` over `text`, dropping spans past EOF
+/// and zero-width spans at column 1 (`sm.end <= ls`), matching `rg -U --vimgrep`.
+priv fn emit_multi_vimgrep_rows(
+    mut out: std.bytes.Bytes, shown: [u8], text: [u8], subs: [Submatch],
+    block_start: u64, first_line: u64, opts: Options, fmt: Format, e: Engine,
+    offset_mode: VimgrepOffset,
+) {
+    let prev_off: u64 = 0
+    let cur_ln = first_line
+    for k in 0..subs.len() {
+        let sm = subs[k]
+        if sm.start >= text.len() { continue }
+        if sm.start >= prev_off {
+            cur_ln += count_byte_avx2(text[prev_off..sm.start], NL)
+        } else {
+            cur_ln = first_line + count_byte_avx2(text[0..sm.start], NL)
+        }
+        prev_off = sm.start
+        let ls = line_begin(text, sm.start)
+        if sm.end <= ls { continue }
+        let nl = std.bytes.find_byte(text, ls, text.len(), NL)
+        let full_le = if nl < text.len() { nl + 1 } else { text.len() }
+        let te = crlf_text_end(text, ls, nl, fmt.crlf)
+        let rel_lo = sm.start - ls
+        let raw_hi = if sm.end < te { sm.end - ls } else { te - ls }
+        let rel_hi = if raw_hi > rel_lo { raw_hi } else { rel_lo }
+        let row_sub = [Submatch { start: rel_lo, end: rel_hi }]
+        let off = match offset_mode {
+            .LineStart => block_start + ls,
+            .MatchStart => block_start + sm.start,
+        }
+        emit_multi_physical_line(
+            mut out, shown, cur_ln, .Some(rel_lo + 1), off, text[ls..full_le],
+            row_sub, .Match, opts, fmt, e, true,
+        )
+    }
+}
+
+/// Emits `--vimgrep` output for a multiline block: one `path:line:col:first_line_text` row per
+/// submatch, expanding `-r` templates across lines before slicing the rendered rows.
 priv fn emit_multi_vimgrep_block(
     mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock,
     opts: Options, fmt: Format, e: Engine, allow_whole_fallback: bool,
 ) {
-    let chunk: [u8] = data[blk.start..blk.full_end]
-    let shown: std.bytes.Bytes = shown_prefix_path(path, opts, fmt)
+    let chunk = data[blk.start..blk.full_end]
+    let shown = shown_prefix_path(path, opts, fmt)
     if blk.subs.len() == 0 {
         if allow_whole_fallback {
-            emit_multi_whole_fallback_lines(mut out, shown.view_of(), chunk, blk.start, blk.first_line, opts, fmt, e)
+            emit_multi_whole_fallback_lines(
+                mut out, shown.view_of(), chunk, blk.start, blk.first_line, opts, fmt, e,
+            )
         }
         return
     }
-    let prev_off: u64 = 0
-    let cur_ln: u64 = blk.first_line
-    for k in 0..blk.subs.len() {
-        let sm: Submatch = blk.subs[k]
-        if sm.start >= prev_off {
-            cur_ln += count_byte_avx2(chunk[prev_off..sm.start], NL)
-        } else {
-            cur_ln = blk.first_line + count_byte_avx2(chunk[0..sm.start], NL)
-        }
-        prev_off = sm.start
-        let ln: u64 = cur_ln
-        let ls: u64 = line_begin(chunk, sm.start)
-        if sm.end <= ls { continue }
-        let nl: u64 = std.bytes.find_byte(chunk, ls, chunk.len, NL)
-        let full_le: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
-        let line_slice: [u8] = chunk[ls..full_le]
-        let te: u64 = crlf_text_end(chunk, ls, nl, fmt.crlf)
-        let rel_lo: u64 = sm.start - ls
-        let raw_hi: u64 = if sm.end < te { sm.end - ls } else { te - ls }
-        let rel_hi: u64 = if raw_hi > rel_lo { raw_hi } else { rel_lo }
-        let row_sub: Vec<Submatch> = [Submatch { start: rel_lo, end: rel_hi }]
-        emit_multi_physical_line(mut out, shown.view_of(), ln, .Some(rel_lo + 1), blk.start + sm.start, line_slice, row_sub.view_of(), .Match, opts, fmt, e, true)
+    match opts.replace {
+        .Some(tpl) => {
+            let caps = line_captures_for(chunk, tpl, e)
+            let (rendered, rep_subs) = replace_line_with_spans(
+                chunk, blk.subs.view_of(), caps, tpl, e,
+            )
+            emit_multi_vimgrep_rows(
+                mut out, shown.view_of(), rendered.view_of(), rep_subs.view_of(),
+                blk.start, blk.first_line, opts, fmt, e, .LineStart,
+            )
+        },
+        .None => emit_multi_vimgrep_rows(
+            mut out, shown.view_of(), chunk, blk.subs.view_of(),
+            blk.start, blk.first_line, opts, fmt, e, .MatchStart,
+        ),
     }
 }
 

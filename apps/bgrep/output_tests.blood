@@ -3269,3 +3269,65 @@ test "multiline vimgrep skips zero-width matches at column 1" {
     let (_, o_fb) = cli_run_slice(["-U", "--vimgrep", r"$"], "abc", "f", true)?
     assert o_fb == "f:1:abc\n"
 }
+
+test "multiline vimgrep applies --replace across lines and updates columns" {
+    let inp = "prefix foo\nbar tail\n"
+    let (_, o_cap) = cli_run_slice(
+        ["-U", "--vimgrep", "-r", r"$2-$1", r"(foo)\n(bar)"], inp, "f", true,
+    )?
+    assert o_cap == "f:1:8:prefix bar-foo tail\n"
+    let (_, o_pcre) = cli_run_slice(
+        ["-P", "-U", "--vimgrep", "-r", r"$2-$1", r"(foo)\n(bar)"], inp, "f", true,
+    )?
+    assert o_pcre == "f:1:8:prefix bar-foo tail\n"
+    let (_, o_off) = cli_run_slice(
+        ["-U", "--vimgrep", "-b", "-r", r"$2-$1", r"(foo)\n(bar)"], inp, "f", true,
+    )?
+    assert o_off == "f:1:8:0:prefix bar-foo tail\n"
+
+    let two = "x foo\nbar y baz\nqux z\n"
+    let (_, o_two) = cli_run_slice(
+        ["-U", "--vimgrep", "-r", "R", r"foo\nbar|baz\nqux"], two, "f", true,
+    )?
+    assert o_two == "f:1:3:x R y R z\nf:1:7:x R y R z\n"
+
+    let (_, o_nl) = cli_run_slice(
+        ["-U", "--vimgrep", "-r", "$$2\n$$1", r"(foo)\n(bar)"], inp, "f", true,
+    )?
+    assert o_nl == "f:1:8:prefix bar\n"
+
+    let doc = "ab\ncd\n"
+    let (_, o_wx) = cli_run_slice(["-U", "--vimgrep", "-r", "X", r"\W*"], doc, "f", true)?
+    let want_wx = "f:1:1:XaXbXcXdX\nf:1:3:XaXbXcXdX\nf:1:5:XaXbXcXdX\n"
+    want_wx.push("f:1:7:XaXbXcXdX\nf:1:9:XaXbXcXdX\n")
+    assert o_wx == want_wx
+    let (_, o_we) = cli_run_slice(["-U", "--vimgrep", "-r", "", r"\W*"], doc, "f", true)?
+    assert o_we == "f:1:2:abcd\nf:1:3:abcd\nf:1:4:abcd\n"
+    let (_, o_all) = cli_run_slice(["-U", "--vimgrep", "-r", "", r"ab\ncd\n"], doc, "f", true)?
+    assert o_all == ""
+    let (_, o_c1) = cli_run_slice(
+        ["-U", "--vimgrep", "-r", "", r"foo|x\n"], "foo bar\n", "f", true,
+    )?
+    assert o_c1 == ""
+    let (_, o_eof) = cli_run_slice(["-U", "--vimgrep", "-r", "", r"c|x\n"], "abc", "f", true)?
+    assert o_eof == ""
+    let (_, o_adj) = cli_run_slice(
+        ["-U", "--vimgrep", "-b", "-r", "XX", r"b\nc|d\ne"], "ab\ncd\nef\n", "f", true,
+    )?
+    assert o_adj == "f:1:2:0:aXXXXf\nf:1:4:0:aXXXXf\n"
+    let (_, o_open) = cli_run_slice(["-U", "--vimgrep", "-r", "X", r"b\n|c?"], doc, "f", true)?
+    assert o_open == "f:1:1:XaXXdX\nf:1:3:XaXXdX\nf:1:4:XaXXdX\nf:1:6:XaXXdX\n"
+    let (_, o_trim) = cli_run_slice(
+        ["-U", "--vimgrep", "--trim", "-r", "R", r"foo\nbar"], "  foo\nbar\n", "f", true,
+    )?
+    assert o_trim == "f:1:3:R\n"
+    let (_, o_crlf) = cli_run_slice(
+        ["-U", "--crlf", "--vimgrep", "-r", r"$2-$1", r"(foo)\r\n(bar)"],
+        "prefix foo\r\nbar tail\r\n", "f", true,
+    )?
+    assert o_crlf == "f:1:8:prefix bar-foo tail\r\n"
+    let (_, o_col) = cli_run_slice(
+        ["-U", "--vimgrep", "--color", "always", "-r", r"$2-$1", r"(foo)\n(bar)"], inp, "f", true,
+    )?
+    assert o_col.contains("prefix \x1b[0m\x1b[1m\x1b[31mbar-foo\x1b[0m tail\n")
+}
