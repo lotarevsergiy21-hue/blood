@@ -27,6 +27,10 @@ priv fn li_test_types() -> Vec<BirTypeNode> {
         .Array { elem: 18, len: 8 },                    // 20: [(u64, u8); 8]
         ty_buf(18),                                     // 21: buf<(u64, u8)>
         ty_slice(6),                                    // 22: [i64]
+        ty_scalar(.I8),                                 // 23: i8
+        ty_slice(23),                                   // 24: [i8]
+        ty_slice(5),                                    // 25: [u32]
+        ty_slice(1),                                    // 26: [u64]
     ]
 }
 
@@ -904,8 +908,9 @@ priv fn li_test_has_starts(body_ops_in: Vec<BirOp>) -> bool {
         BirSlot { id: 6, name: "ta", ty: 20, kind: .Local },
         BirSlot { id: 7, name: "tb", ty: 21, kind: .Local },
         BirSlot { id: 8, name: "mv", ty: 14, kind: .Local },
+        BirSlot { id: 9, name: "fs", ty: 15, kind: .Local },
     ]
-    let reg_types: Vec<u32> = [2, 0, 1, 3, 4, 18]
+    let reg_types: Vec<u32> = [2, 0, 1, 3, 4, 18, 13]
     let blks: Vec<BirBlock> = [
         BirBlock { id: 0, label: "entry", insts: [], term: BirTerminator.Jump { target: 1 }, loop_origin: Option.None },
         BirBlock { id: 1, label: "head", insts: insts_of([BirOp.Const { dst: 0, value: BirLiteral.Bool { value: false } }]), term: BirTerminator.Branch { cond: 0, then_bb: 2, else_bb: 3, weights: Option.None }, loop_origin: Option.None },
@@ -937,14 +942,18 @@ test "idiom_fn_starts filters field-only, aggregate, and one-sided non-u8 loops 
         .BufGet { dst: 5, source: .Place(li_test_whole(7)), index: 2, bounds: .Checked, take: false },
         .BufSet { place: li_test_whole(7), index: 2, elem: 5, bounds: .Checked, taken: false },
     ])
-    // One-sided non-u8 read or write and immutable-deref write are rejected.
+    // One-sided non-u8 read, one-sided float write, and immutable-deref write are rejected.
     assert !li_test_has_starts([li_test_ld(4, li_test_idx(5, 2, 4))])
-    assert !li_test_has_starts([li_test_st(li_test_idx(5, 2, 4), 4)])
-    assert !li_test_has_starts([li_test_st(li_test_idx(0, 2, 3), 3)])
+    assert !li_test_has_starts([li_test_st(li_test_idx(9, 2, 13), 6)])
     assert !li_test_has_starts([li_test_ld(4, li_test_idx(5, 2, 4)), li_test_st(li_test_view_idx(2, 8, 2, 3), 3)])
     assert !li_test_has_starts([li_test_ld(3, BirPlace { root: 0, projections: [BirProj.Field { field_idx: 0u64, field_ty: 7u32 }, BirProj.Index { index: 2, elem_ty: 3, bounds: Bounds.Checked }] })])
     assert !li_test_has_starts([li_test_ld(3, BirPlace { root: 2, projections: [BirProj.Deref { elem_ty: 8, mutable: false }, BirProj.Deref { elem_ty: 8, mutable: false }, BirProj.Index { index: 2, elem_ty: 3, bounds: Bounds.Checked }] })])
-    assert !li_test_has_starts([.BufSet { place: li_test_whole(3), index: 2, elem: 4, bounds: .Checked, taken: false }])
+    // One-sided integer writes are accepted for ByteFill.
+    assert li_test_has_starts([li_test_st(li_test_idx(5, 2, 4), 4)])
+    assert li_test_has_starts([li_test_st(li_test_idx(0, 2, 3), 3)])
+    assert li_test_has_starts([
+        .BufSet { place: li_test_whole(3), index: 2, elem: 4, bounds: .Checked, taken: false },
+    ])
     assert !li_test_has_starts([.BufGet { dst: 3, source: .Place(li_test_whole(1)), index: 2, bounds: .Checked, take: true }])
     assert !li_test_has_starts([
         li_test_ld(4, li_test_idx(5, 2, 4)),
@@ -1427,4 +1436,380 @@ test "widened copy idiom: slice and mut-slice dst, BufGet src, len bounds, param
         ir_judge(cc, "li_w_i64", ir_i64)?
         ir_judge(cc, "li_w_ucap", ir_u)?
     }
+}
+
+@derive(Copy)
+priv enum FillValKind {
+    ParamSlot
+    ScalarConst { scalar: BirScalar, bits: u64 }
+    BoolConst { value: bool, hoisted: bool }
+}
+
+@derive(Copy)
+priv enum FillOffsetKind { Zero, Param }
+
+@derive(Copy)
+priv enum FillStoreKind { Place, BufSet }
+
+@derive(Copy)
+priv struct FillCase {
+    priv dst_ty: u32
+    priv elem_ty: u32
+    priv val: FillValKind
+    priv offset: FillOffsetKind
+    priv store: FillStoreKind
+    priv const_hi: Option<u64>
+    priv step: u64
+}
+
+/// Default `ByteFill` fixture: `for i in lo..hi { dst[d0 + i] = fill }` on `mut dst: [u8]`.
+priv fn li_test_fill_default() -> FillCase {
+    FillCase {
+        dst_ty: 8, elem_ty: 3, val: .ParamSlot, offset: .Param,
+        store: .Place, const_hi: .None, step: 1,
+    }
+}
+
+/// Builds a BIR function running `i = lo; while i < hi { dst[d0 + i] = val; i += step }; return i`.
+priv fn li_test_fill_fn(cfg: FillCase) -> BirFunction {
+    let params: Vec<BirParam> = [
+        BirParam { name: "dst", slot: 0, ty: cfg.dst_ty, convention: .Inout },
+        BirParam { name: "d0", slot: 1, ty: 1, convention: .Read },
+        BirParam { name: "lo", slot: 2, ty: 1, convention: .Read },
+        BirParam { name: "hi", slot: 3, ty: 1, convention: .Read },
+        BirParam { name: "fill", slot: 4, ty: cfg.elem_ty, convention: .Read },
+    ]
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "dst", ty: cfg.dst_ty, kind: .ParamInout },
+        BirSlot { id: 1, name: "d0", ty: 1, kind: .ParamValue },
+        BirSlot { id: 2, name: "lo", ty: 1, kind: .ParamValue },
+        BirSlot { id: 3, name: "hi", ty: 1, kind: .ParamValue },
+        BirSlot { id: 4, name: "fill", ty: cfg.elem_ty, kind: .ParamValue },
+        BirSlot { id: 5, name: "i", ty: 1, kind: .Local },
+    ]
+    let rt: Vec<u32> = Vec.new()
+    let r_lo = li_test_reg(mut rt, 1)
+    let r_ih = li_test_reg(mut rt, 1)
+    let r_hi = li_test_reg(mut rt, 1)
+    let r_cond = li_test_reg(mut rt, 2)
+    let r_id = li_test_reg(mut rt, 1)
+    let r_d0 = li_test_reg(mut rt, 1)
+    let r_di = li_test_reg(mut rt, 1)
+    let r_val = li_test_reg(mut rt, cfg.elem_ty)
+    let r_ii = li_test_reg(mut rt, 1)
+    let r_st = li_test_reg(mut rt, 1)
+    let r_in = li_test_reg(mut rt, 1)
+    let r_ret = li_test_reg(mut rt, 1)
+
+    let b0: Vec<BirOp> = [li_test_ld(r_lo, li_test_whole(2)), li_test_st(li_test_whole(5), r_lo)]
+    if cfg.val is .BoolConst { value, hoisted: true } {
+        b0.push(.Const { dst: r_val, value: .Bool(value) })
+    }
+    let hi_op = match cfg.const_hi {
+        .Some(v) => li_test_c(r_hi, .U64, v)
+        .None => li_test_ld(r_hi, li_test_whole(3))
+    }
+    let b1: Vec<BirOp> = [
+        li_test_ld(r_ih, li_test_whole(5)),
+        hi_op,
+        .Binary { dst: r_cond, operand_ty: 1, op: .Lt, lhs: r_ih, rhs: r_hi },
+    ]
+    let b2: Vec<BirOp> = [li_test_ld(r_id, li_test_whole(5))]
+    let d_idx = match cfg.offset {
+        .Zero => r_id
+        .Param => {
+            b2.push(li_test_ld(r_d0, li_test_whole(1)))
+            b2.push(.Binary { dst: r_di, operand_ty: 1, op: .IntAddChecked, lhs: r_d0, rhs: r_id })
+            r_di
+        }
+    }
+    match cfg.val {
+        .ParamSlot => b2.push(li_test_ld(r_val, li_test_whole(4)))
+        .ScalarConst { scalar, bits } => b2.push(li_test_c(r_val, scalar, bits))
+        .BoolConst { value, hoisted } => {
+            if !hoisted { b2.push(.Const { dst: r_val, value: .Bool(value) }) }
+        }
+    }
+    match cfg.store {
+        .Place => b2.push(li_test_st(li_test_idx(0, d_idx, cfg.elem_ty), r_val))
+        .BufSet => b2.push(.BufSet {
+            place: li_test_whole(0), index: d_idx, elem: r_val, bounds: .Checked, taken: false,
+        })
+    }
+    b2.push(li_test_ld(r_ii, li_test_whole(5)))
+    b2.push(li_test_c(r_st, .U64, cfg.step))
+    b2.push(.Binary { dst: r_in, operand_ty: 1, op: .IntAddChecked, lhs: r_ii, rhs: r_st })
+    b2.push(li_test_st(li_test_whole(5), r_in))
+    let b3: Vec<BirOp> = [li_test_ld(r_ret, li_test_whole(5))]
+    let blks: Vec<BirBlock> = [
+        BirBlock {
+            id: 0, label: "entry", insts: insts_of(b0),
+            term: .Jump(1), loop_origin: .None,
+        },
+        BirBlock {
+            id: 1, label: "head", insts: insts_of(b1),
+            term: .Branch { cond: r_cond, then_bb: 2, else_bb: 3, weights: .None },
+            loop_origin: .None,
+        },
+        BirBlock {
+            id: 2, label: "body", insts: insts_of(b2),
+            term: .Jump(1), loop_origin: .None,
+        },
+        BirBlock {
+            id: 3, label: "exit", insts: insts_of(b3),
+            term: .Return { value: r_ret, origin: .None }, loop_origin: .None,
+        },
+    ]
+    li_test_mk_fn(params, slots, 1, rt, blks, false)
+}
+
+test "ByteFill loop idiom lowers guarded byte, bool, and splat fills to llvm.memset" {
+    let host = ir_judge_host_target()
+
+    // 1. Dynamic `u8` slot fill over `lo..hi` with `d0 + i` offset on `[u8]`.
+    let f_dyn = li_test_fill_fn(li_test_fill_default())
+    let p_dyn = li_test_plan(.X86_64Linux, [], f_dyn)?
+    assert p_dyn.len() == 1
+    assert p_dyn[0].kind is .ByteFill(bf) && bf.value is .Slot(4)
+    let ir_dyn = li_test_emit(0xE401, host, .Off, false, false, 0, f_dyn)?
+    assert ir_dyn.contains("loop_pre_1:\n")
+    assert ir_dyn.contains("icmp ult i64 %li_i0_")
+    assert ir_dyn.contains("li_chk_")
+    assert ir_dyn.contains("li_fast_")
+    assert ir_dyn.contains("add nuw i64 %li_d0_")
+    assert ir_dyn.contains("sub nuw i64 %li_hi_")
+    assert ir_dyn.contains("call void @llvm.memset.p0.i64(ptr align 1 ")
+    assert ir_dyn.contains(", i1 false)")
+    assert std.text.count(ir_dyn, "declare void @llvm.memset.p0.i64(") == 1
+
+    // 2. Constant `u8` fill with zero offset on `[u8; 64]` skips `%li_st_`.
+    let c_arr = li_test_fill_default()
+    c_arr.dst_ty = 7
+    c_arr.offset = .Zero
+    c_arr.val = .ScalarConst { scalar: .U8, bits: 0xAB }
+    let ir_arr = li_test_emit(0xE402, host, .Off, false, true, 0, li_test_fill_fn(c_arr))?
+    assert ir_arr.contains("call void @llvm.memset.p0.i64(ptr align 1 ")
+    assert ir_arr.contains(", i8 171, i64 ")
+    assert !ir_arr.contains("%li_st_")
+
+    // 3. `i8` negative constant (sign-extended bits) and runtime `i8` slot.
+    let c_i8c = li_test_fill_default()
+    c_i8c.dst_ty = 24
+    c_i8c.elem_ty = 23
+    c_i8c.val = .ScalarConst { scalar: .I8, bits: 0xFFFF_FFFF_FFFF_FFFF }
+    let ir_i8c = li_test_emit(0xE403, host, .Off, false, false, 0, li_test_fill_fn(c_i8c))?
+    assert ir_i8c.contains(", i8 255, i64 ")
+    let c_i8s = li_test_fill_default()
+    c_i8s.dst_ty = 24
+    c_i8s.elem_ty = 23
+    let ir_i8s = li_test_emit(0xE404, host, .Off, false, false, 0, li_test_fill_fn(c_i8s))?
+    assert ir_i8s.contains("call void @llvm.memset.p0.i64(ptr align 1 ")
+    assert ir_i8s.contains("i8 %li_fv_")
+
+    // 4. `bool` constant (in-loop and hoisted) and runtime `bool` slot (masked to low bit).
+    let c_bf = li_test_fill_default()
+    c_bf.dst_ty = 16
+    c_bf.elem_ty = 2
+    c_bf.val = .BoolConst { value: false, hoisted: false }
+    let ir_bf = li_test_emit(0xE405, host, .Off, false, false, 0, li_test_fill_fn(c_bf))?
+    assert ir_bf.contains(", i8 0, i64 ")
+    let c_bt = li_test_fill_default()
+    c_bt.dst_ty = 16
+    c_bt.elem_ty = 2
+    c_bt.val = .BoolConst { value: true, hoisted: true }
+    let ir_bt = li_test_emit(0xE406, host, .Off, false, false, 0, li_test_fill_fn(c_bt))?
+    assert ir_bt.contains(", i8 1, i64 ")
+    let c_bs = li_test_fill_default()
+    c_bs.dst_ty = 16
+    c_bs.elem_ty = 2
+    let ir_bs = li_test_emit(0xE407, host, .Off, false, false, 0, li_test_fill_fn(c_bs))?
+    assert ir_bs.contains("and i8 %li_fvr_")
+    assert ir_bs.contains(", 1")
+
+    // 5. Uniform byte-splat constants on `u16`, `u32`, `u64`, and `i64`.
+    let c_u16 = li_test_fill_default()
+    c_u16.dst_ty = 11
+    c_u16.elem_ty = 4
+    c_u16.val = .ScalarConst { scalar: .U16, bits: 0xFFFF }
+    let ir_u16 = li_test_emit(0xE408, host, .Off, false, false, 0, li_test_fill_fn(c_u16))?
+    assert ir_u16.contains("4611686018427387903")
+    assert ir_u16.contains("mul nuw i64 %li_cnt_")
+    assert ir_u16.contains("call void @llvm.memset.p0.i64(ptr align 2 ")
+    assert ir_u16.contains(", i8 255, i64 ")
+    let c_u32 = li_test_fill_default()
+    c_u32.dst_ty = 25
+    c_u32.elem_ty = 5
+    c_u32.val = .ScalarConst { scalar: .U32, bits: 0xAAAA_AAAA }
+    let ir_u32 = li_test_emit(0xE409, host, .Off, false, false, 0, li_test_fill_fn(c_u32))?
+    assert ir_u32.contains("call void @llvm.memset.p0.i64(ptr align 4 ")
+    assert ir_u32.contains(", i8 170, i64 ")
+    let c_u64 = li_test_fill_default()
+    c_u64.dst_ty = 26
+    c_u64.elem_ty = 1
+    c_u64.val = .ScalarConst { scalar: .U64, bits: 0 }
+    let ir_u64 = li_test_emit(0xE40A, host, .Off, false, false, 0, li_test_fill_fn(c_u64))?
+    assert ir_u64.contains("call void @llvm.memset.p0.i64(ptr align 8 ")
+    assert ir_u64.contains(", i8 0, i64 ")
+    let c_i64 = li_test_fill_default()
+    c_i64.dst_ty = 22
+    c_i64.elem_ty = 6
+    c_i64.val = .ScalarConst { scalar: .I64, bits: 0xFFFF_FFFF_FFFF_FFFF }
+    let ir_i64 = li_test_emit(0xE40B, host, .Off, false, false, 0, li_test_fill_fn(c_i64))?
+    assert ir_i64.contains("call void @llvm.memset.p0.i64(ptr align 8 ")
+    assert ir_i64.contains(", i8 255, i64 ")
+
+    // 6. `never_static` `buf<u8>` via `BufSet` and `SliceLen` bound on `[u8]`.
+    let c_buf = li_test_fill_default()
+    c_buf.dst_ty = 9
+    c_buf.store = .BufSet
+    c_buf.offset = .Zero
+    let ir_buf = li_test_emit(0xE40C, host, .Off, false, false, 1, li_test_fill_fn(c_buf))?
+    assert ir_buf.contains("call void @llvm.memset.p0.i64(ptr align 1 ")
+    let f_slen = li_test_fill_fn(li_test_fill_default())
+    f_slen.blocks[1].insts[1].op = .SliceLen { dst: 2, place: li_test_whole(0) }
+    f_slen.blocks[1].insts[1].ownership = .None
+    let ir_slen = li_test_emit(0xE40D, host, .Off, false, false, 0, f_slen)?
+    assert ir_slen.contains("call void @llvm.memset.p0.i64(ptr align 1 ")
+
+    // 7. Wrapping index/step additions still match (fast path proves no overflow; wrap falls back).
+    let f_wrap = li_test_fill_fn(li_test_fill_default())
+    for i in 0..f_wrap.blocks[2].insts.len() {
+        if f_wrap.blocks[2].insts[i].op is .Binary { dst, operand_ty, op: .IntAddChecked, lhs, rhs }
+        {
+            f_wrap.blocks[2].insts[i].op = .Binary {
+                dst, operand_ty, op: .IntAddWrap, lhs, rhs,
+            }
+        }
+    }
+    let ir_wrap = li_test_emit(0xE412, host, .Off, false, false, 0, f_wrap)?
+    assert ir_wrap.contains("loop_pre_1:\n")
+    assert ir_wrap.contains("call void @llvm.memset.p0.i64(ptr align 1 ")
+
+    // 8. 32-bit wasm32 bounds-checks `dlen` against `u32::MAX / elem_size` and narrows GEP index.
+    let ir_w8 = li_test_emit(0xE40E, "wasm32-unknown-unknown", .Off, false, false, 0, f_dyn)?
+    assert ir_w8.contains("loop_pre_1:\n")
+    assert ir_w8.contains("4294967295")
+    assert ir_w8.contains("trunc i64 ")
+    assert ir_w8.contains("getelementptr i8")
+    assert !ir_w8.contains("getelementptr nuw")
+    assert ir_w8.contains("call void @llvm.memset.p0.i64(ptr align 1 ")
+    let ir_w16 = li_test_emit(
+        0xE40F, "wasm32-unknown-unknown", .Off, false, false, 0, li_test_fill_fn(c_u16),
+    )?
+    assert ir_w16.contains("loop_pre_1:\n")
+    assert ir_w16.contains("2147483647")
+    assert ir_w16.contains("mul nuw i64 %li_cnt_")
+    assert ir_w16.contains("call void @llvm.memset.p0.i64(ptr align 2 ")
+
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        ir_judge(cc, "li_f_dyn", ir_dyn)?
+        ir_judge(cc, "li_f_arr", ir_arr)?
+        ir_judge(cc, "li_f_i8c", ir_i8c)?
+        ir_judge(cc, "li_f_i8s", ir_i8s)?
+        ir_judge(cc, "li_f_bf", ir_bf)?
+        ir_judge(cc, "li_f_bt", ir_bt)?
+        ir_judge(cc, "li_f_bs", ir_bs)?
+        ir_judge(cc, "li_f_u16", ir_u16)?
+        ir_judge(cc, "li_f_u32", ir_u32)?
+        ir_judge(cc, "li_f_u64", ir_u64)?
+        ir_judge(cc, "li_f_i64", ir_i64)?
+        ir_judge(cc, "li_f_buf", ir_buf)?
+        ir_judge(cc, "li_f_slen", ir_slen)?
+        ir_judge(cc, "li_f_wrap", ir_wrap)?
+    }
+}
+
+test "ByteFill loop idiom rejects non-splat, float, volatile, and unsafe fill shapes" {
+    let host = ir_judge_host_target()
+
+    // Non-splat multi-byte integer constants and runtime multi-byte slot.
+    let bad_u16 = li_test_fill_default()
+    bad_u16.dst_ty = 11
+    bad_u16.elem_ty = 4
+    bad_u16.val = .ScalarConst { scalar: .U16, bits: 0x0102 }
+    assert li_test_plan(.X86_64Linux, [], li_test_fill_fn(bad_u16))?.len() == 0
+    bad_u16.val = .ParamSlot
+    assert li_test_plan(.X86_64Linux, [], li_test_fill_fn(bad_u16))?.len() == 0
+
+    let bad_u32 = li_test_fill_default()
+    bad_u32.dst_ty = 25
+    bad_u32.elem_ty = 5
+    bad_u32.val = .ScalarConst { scalar: .U32, bits: 8 }
+    assert li_test_plan(.X86_64Linux, [], li_test_fill_fn(bad_u32))?.len() == 0
+
+    let bad_u64 = li_test_fill_default()
+    bad_u64.dst_ty = 26
+    bad_u64.elem_ty = 1
+    bad_u64.val = .ScalarConst { scalar: .U64, bits: 1 }
+    assert li_test_plan(.X86_64Linux, [], li_test_fill_fn(bad_u64))?.len() == 0
+
+    // Float fill stays scalar even for zero bits.
+    let bad_f64 = li_test_fill_default()
+    bad_f64.dst_ty = 15
+    bad_f64.elem_ty = 13
+    bad_f64.val = .ScalarConst { scalar: .F64, bits: 0 }
+    assert li_test_plan(.X86_64Linux, [], li_test_fill_fn(bad_f64))?.len() == 0
+
+    // Non-unit stride, zero constant bound, and non-never_static buf<u8>.
+    let bad_step = li_test_fill_default()
+    bad_step.step = 2
+    assert li_test_plan(.X86_64Linux, [], li_test_fill_fn(bad_step))?.len() == 0
+
+    let bad_zero = li_test_fill_default()
+    bad_zero.const_hi = .Some(0)
+    assert li_test_plan(.X86_64Linux, [], li_test_fill_fn(bad_zero))?.len() == 0
+
+    let bad_buf = li_test_fill_default()
+    bad_buf.dst_ty = 9
+    bad_buf.store = .BufSet
+    assert li_test_plan(.X86_64Linux, [], li_test_fill_fn(bad_buf))?.len() == 0
+
+    // `VolatileZero` side effect inside the loop body is rejected.
+    let f_vol = li_test_fill_fn(li_test_fill_default())
+    f_vol.blocks[2].insts.push(ir_probe_inst(.VolatileZero { place: li_test_whole(0) }))
+    li_test_attach_own(mut f_vol, false)
+    assert li_test_plan(.X86_64Linux, [], f_vol)?.len() == 0
+
+    // Mutating the `fill`, `d0`, or `hi` slot inside the loop body is rejected.
+    let f_mut = li_test_fill_fn(li_test_fill_default())
+    let r_z8 = li_test_reg(mut f_mut.reg_types, 3)
+    f_mut.blocks[2].insts.push(ir_probe_const(r_z8, .Scalar { scalar: .U8, bits: 0 }))
+    f_mut.blocks[2].insts.push(ir_probe_inst(li_test_st(li_test_whole(4), r_z8)))
+    li_test_attach_own(mut f_mut, false)
+    assert li_test_plan(.X86_64Linux, [], f_mut)?.len() == 0
+    for s in [1u32, 3u32] {
+        let f_ms = li_test_fill_fn(li_test_fill_default())
+        let r_z64 = li_test_reg(mut f_ms.reg_types, 1)
+        f_ms.blocks[2].insts.push(ir_probe_const(r_z64, .Scalar { scalar: .U64, bits: 0 }))
+        f_ms.blocks[2].insts.push(ir_probe_inst(li_test_st(li_test_whole(s), r_z64)))
+        li_test_attach_own(mut f_ms, false)
+        assert li_test_plan(.X86_64Linux, [], f_ms)?.len() == 0
+    }
+
+    // A second indexed write in the loop body is rejected.
+    let f_w2 = li_test_fill_fn(li_test_fill_default())
+    let r_i0 = li_test_reg(mut f_w2.reg_types, 1)
+    let r_v0 = li_test_reg(mut f_w2.reg_types, 3)
+    f_w2.blocks[2].insts.push(ir_probe_const(r_i0, .Scalar { scalar: .U64, bits: 0 }))
+    f_w2.blocks[2].insts.push(ir_probe_const(r_v0, .Scalar { scalar: .U8, bits: 7 }))
+    f_w2.blocks[2].insts.push(ir_probe_inst(li_test_st(li_test_idx(0, r_i0, 3), r_v0)))
+    li_test_attach_own(mut f_w2, false)
+    assert li_test_plan(.X86_64Linux, [], f_w2)?.len() == 0
+
+    // Early exit from the loop body is rejected.
+    let f_exit = li_test_fill_fn(li_test_fill_default())
+    let r_cb = li_test_reg(mut f_exit.reg_types, 2)
+    f_exit.blocks[2].insts.push(ir_probe_const(r_cb, .Bool(true)))
+    f_exit.blocks[2].term = .Branch { cond: r_cb, then_bb: 1, else_bb: 3, weights: .None }
+    li_test_attach_own(mut f_exit, false)
+    assert li_test_plan(.X86_64Linux, [], f_exit)?.len() == 0
+
+    // Step-counting and unchecked-bounds modes skip loop-idiom prechecks.
+    let f_ok = li_test_fill_fn(li_test_fill_default())
+    let ir_step = li_test_emit(0xE410, host, .Shared, false, false, 0, f_ok)?
+    assert !ir_step.contains("loop_pre_")
+    let ir_unchk = li_test_emit(0xE411, host, .Off, true, false, 0, f_ok)?
+    assert !ir_unchk.contains("loop_pre_")
 }

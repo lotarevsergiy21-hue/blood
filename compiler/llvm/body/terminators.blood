@@ -601,6 +601,101 @@ priv fn push_loop_idiom_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: B
             push_ir_store(mut out, fe, "i64", tk_s, j_ptr, 8)
             inst_push(mut out, fe, exit_br)
         }
+        .ByteFill(fill) => {
+            let es = fill.element.size
+            let ea = fill.element.align
+            if es == 0 || ea == 0 || es % ea != 0 {
+                fail BodyGap { reason: "loop idiom fill element has invalid size or align" }
+            }
+            let i_ptr = slot_ptr(fe, fill.idx_slot)?
+            let nid = ir_id("", n)
+            let hdr_s = ir_id("", header.to_u64())
+            let exit_lbl = ""
+            push_loop_guard_target(mut exit_lbl, header, exit_bb, idioms, hoists)
+            let i0_s = ir_id("%li_i0_", n)
+            push_ir_load(mut out, fe, i0_s, "i64", i_ptr, 8)
+            let hi_s = push_idiom_u64(mut out, fe, "%li_hi_", n, fill.hi)?
+            // Exit immediately when `i0 >= hi` so `idx_slot` stays unchanged and `llvm.memset`
+            // never runs with length 0 (avoiding null/dangling pointers on empty buffers).
+            inst_ir3(mut out, fe, "  %li_lt_~0 = icmp ult i64 ~1, ~2", nid, i0_s, hi_s)
+            inst_ir2(mut out, fe, "  br i1 %li_lt_~0, label %li_chk_~0, label ~1", nid, exit_lbl)
+            push_ir_label_id(mut out, "li_chk_", n)
+            let d0_s = push_idiom_u64(mut out, fe, "%li_d0_", n, fill.d0)?
+            let nd = fresh_tmp(mut fe)
+            let (dp, dlen) = push_idiom_bytes(
+                mut out, fe, c, m, memo, nd, fill.dst_slot, fill.dst_kind,
+            )?
+            // With `i0 < hi`, `d0 <= dlen && hi <= dlen - d0` guarantees `d0 + i < dlen` without
+            // `u64` overflow for every `i` in `[i0, hi)`. Otherwise fall back to the scalar loop
+            // to preserve exact overflow/bounds trap order and partial writes.
+            inst_ir3(mut out, fe, "  %li_dok0_~0 = icmp ule i64 ~1, ~2", nid, d0_s, dlen)
+            inst_ir3(mut out, fe, "  %li_drem_~0 = sub i64 ~1, ~2", nid, dlen, d0_s)
+            inst_ir2(mut out, fe, "  %li_dok1_~0 = icmp ule i64 ~1, %li_drem_~0", nid, hi_s)
+            let ok_s = ir_id("%li_ok0_", n)
+            inst_ir2(mut out, fe, "  ~0 = and i1 %li_dok0_~1, %li_dok1_~1", ok_s, nid)
+            if is_b32 || es > 1 {
+                let max_elems = ir_id("", slice_len_max(fe.ptr_width, 1) / es)
+                inst_ir3(mut out, fe, "  %li_dmax_~0 = icmp ule i64 ~1, ~2", nid, dlen, max_elems)
+                let ok1 = ir_id("%li_ok1_", n)
+                inst_ir3(mut out, fe, "  ~0 = and i1 ~1, %li_dmax_~2", ok1, ok_s, nid)
+                ok_s = ok1
+            }
+            inst_ir4(
+                mut out, fe, "  br i1 ~0, label %li_fast_~1, label %bb_~2~3",
+                ok_s, nid, hdr_s, w_ok,
+            )
+            push_ir_label_id(mut out, "li_fast_", n)
+            let start_s = if fill.d0 is .Const(0) {
+                i0_s.clone()
+            } else {
+                let st = ir_id("%li_st_", n)
+                inst_ir3(mut out, fe, "  ~0 = add nuw i64 ~1, ~2", st, d0_s, i0_s)
+                st
+            }
+            let cnt_s = ir_id("%li_cnt_", n)
+            inst_ir3(mut out, fe, "  ~0 = sub nuw i64 ~1, ~2", cnt_s, hi_s, i0_s)
+            let start_b = if es == 1 {
+                start_s
+            } else {
+                let sb = ir_id("%li_stb_", n)
+                inst_ir3(mut out, fe, "  ~0 = mul nuw i64 ~1, ~2", sb, start_s, ir_id("", es))
+                sb
+            }
+            let nb_s = if es == 1 {
+                cnt_s
+            } else {
+                let nb = ir_id("%li_nb_", n)
+                inst_ir3(mut out, fe, "  ~0 = mul nuw i64 ~1, ~2", nb, cnt_s, ir_id("", es))
+                nb
+            }
+            let daddr = ir_id("%li_dpa_", n)
+            emit_unsigned_gep(mut out, fe, daddr, ir_id("%li_dpi_", n), "i8", dp, start_b)
+            let byte_s = match fill.value {
+                .Const(byte) => ir_id("", byte.to_u64())
+                .Slot(slot) => {
+                    let vp = slot_ptr(fe, slot)?
+                    let vr = ir_id("%li_fv_", n)
+                    push_ir_load(mut out, fe, vr, "i8", vp, 1)
+                    vr
+                }
+                .BoolSlot(slot) => {
+                    let vp = slot_ptr(fe, slot)?
+                    let raw = ir_id("%li_fvr_", n)
+                    let vr = ir_id("%li_fv_", n)
+                    push_ir_load(mut out, fe, raw, "i8", vp, 1)
+                    inst_ir2(mut out, fe, "  ~0 = and i8 ~1, 1", vr, raw)
+                    vr
+                }
+            }
+            let ea_s = ir_id("", ea)
+            inst_ir4(
+                mut out, fe,
+                "  call void @llvm.memset.p0.i64(ptr align ~0 ~1, i8 ~2, i64 ~3, i1 false)",
+                ea_s, daddr, byte_s, nb_s,
+            )
+            push_ir_store(mut out, fe, "i64", hi_s, i_ptr, 8)
+            inst_push(mut out, fe, exit_br)
+        }
         LoopIdiomKind.ReadLe { read } => {
             let i_ptr = slot_ptr(fe, read.idx_slot)?
             let v_ptr = slot_ptr(fe, read.acc_slot)?
