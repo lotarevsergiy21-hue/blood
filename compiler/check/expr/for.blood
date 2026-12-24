@@ -63,10 +63,11 @@ pub fn for_range(env: Env, mut s: State, r: Request, written: Option<blood.TyId>
     let (limit_expr, inclusive) = for_inclusive_bound(env, marked)
     // The marker call itself is never evaluated; its argument is, so account for the node here.
     if inclusive { visit_expr(mut s, marked)? }
-    let declared: Option<blood.TyId> = if written is .None && scalar_bare(env, start) && scalar_bare(env, limit_expr) {
+    let declared: Option<blood.TyId> = if written is .None && scalar_untyped(env, start) && scalar_untyped(env, limit_expr) {
         Option.Some(index_ty(mut s, site(r.expr))?)
     } else { written }
-    let flip = declared is .None && scalar_bare(env, start)
+    let flip = declared is .None && scalar_untyped(env, start)
+    let lhs_gap = scalar_open_lhs_gap(env, mut s, flip, start)?
     let anchor = if flip { limit_expr } else { start }
     let bound = match declared {
         .Some(t) => flow_operand(env, mut s, r, anchor, t)?
@@ -77,10 +78,29 @@ pub fn for_range(env: Env, mut s: State, r: Request, written: Option<blood.TyId>
     }
     let t = declared ?? known_ty(mut s, bound, site(anchor))?
     if !(s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.Int) { fail reject_mismatch(s.b.g.types, site(anchor), index_ty(mut s, site(anchor))?, t) }
-    // The bound checked first is read before the other is checked.
+    // The bound checked first is read before the other is checked; when `start` is a flipped
+    // compound untyped expression, it is emitted and saved in `lhs_gap` ahead of `limit_expr`.
     let held = for_save(env, mut s, bound, t)?
-    let other = flow_operand(env, mut s, r, if flip { start } else { limit_expr }, t)?
-    let held_other = for_save(env, mut s, other, t)?
+    let other_expr = if flip { start } else { limit_expr }
+    let held_other = match lhs_gap {
+        .Some((entry, cont)) => {
+            let saved_at = s.b.at
+            let saved_span = s.b.span
+            defer {
+                s.b.at = saved_at
+                s.b.span = saved_span
+            }
+            s.b.enter(entry)?
+            let other = flow_operand(env, mut s, r, other_expr, t)?
+            let saved_local = for_save(env, mut s, other, t)?
+            if !s.b.is_dead() { s.b.end(.Goto { to: cont })? }
+            saved_local
+        }
+        .None => {
+            let other = flow_operand(env, mut s, r, other_expr, t)?
+            for_save(env, mut s, other, t)?
+        }
+    }
     let first = if flip { held_other } else { held }
     let last = if flip { held } else { held_other }
     let cursor = new_view_local(mut s, t)
