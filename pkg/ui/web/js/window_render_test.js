@@ -9077,4 +9077,54 @@ function makeMockWindow() {
     }
   }
 }
+// 44. Editable textField mirrors its label as native placeholder; readOnly stays blank (#2368).
+{
+  const { doc, root, makeEl } = makeMockDom()
+  const surface = makeEl('div', 'surface')
+  const access = makeEl('div', 'access')
+  surface.appendChild(access)
+  root.appendChild(surface)
+  const origDoc = globalThis.document
+  globalThis.document = doc
+  try {
+    const sync = semantics(access, null, () => {}, () => true)
+    const field = (id, flags, name, value = '') => ({
+      id, role: ROLE.textField, flags, value, name, posInSet: 0, setSize: 0, rect: [0, 0, 120, 30],
+    })
+    const btn = (id, name) => ({
+      id, role: ROLE.button, flags: 0, value: '', name, posInSet: 0, setSize: 0, rect: [0, 40, 80, 24],
+    })
+    const frame = controls => ({ ring: false, focus: 0n, focusRev: 0n, selection: [0, 0], controls, modal: false })
+
+    sync(frame([
+      field(1n, 0, 'Search'),
+      field(2n, A11Y_FLAG.readOnly, 'Locked'),
+      field(3n, A11Y_FLAG.disabled, 'Muted'),
+      btn(4n, 'Go'),
+    ]), false)
+    const [f1, f2, f3, b4] = access.children
+    assert.equal(f1.placeholder, 'Search')
+    assert.equal(f1.ariaLabel, 'Search')
+    assert.equal(f2.placeholder, '')
+    assert.equal(f2.ariaLabel, 'Locked')
+    assert.equal(f3.placeholder, 'Muted')
+    assert.equal(b4.placeholder, undefined)
+
+    // Transitions between editable and readOnly update placeholder without dropping ariaLabel.
+    sync(frame([
+      field(1n, A11Y_FLAG.readOnly, 'Search', 'hi'),
+      field(2n, 0, 'Filter'),
+      field(3n, 0, undefined),
+    ]), false)
+    assert.equal(f1.placeholder, '')
+    assert.equal(f1.ariaLabel, 'Search')
+    assert.equal(f2.placeholder, 'Filter')
+    assert.equal(f3.placeholder, '')
+    sync.destroy()
+  } finally {
+    if (origDoc === undefined) delete globalThis.document
+    else globalThis.document = origDoc
+  }
+}
+
 console.log('window_render_test: ok')
