@@ -281,7 +281,8 @@ priv fn lower_ebnf_node_inner(
     }
 }
 
-/// Compile a raw EBNF / GBNF grammar string ending at `next_pc`, using `root_rule_name` (defaults to `"root"` or first rule).
+/// Compile a raw EBNF / GBNF grammar string ending at `next_pc`, using `root_rule_name`
+/// (defaults to `"root"` or first rule). `next_pc` must already be emitted and patched.
 priv fn compile_ebnf_into_builder(
     mut b: Builder,
     ebnf_bytes: [u8],
@@ -393,6 +394,8 @@ priv fn compile_ebnf_into_builder(
         if start_rule < 0i32 { start_rule = 0i32; };
     };
 
+    let first_rule_pc = b.insts.len()
+    let first_ct_node = b.ct_nodes.len()
     let n_rules: u64 = ast.rule_names.len();
     let rule_entry_pcs: Vec<u32> = Vec.with_capacity<u32>(n_rules);
     for _ in 0..n_rules {
@@ -404,6 +407,12 @@ priv fn compile_ebnf_into_builder(
         let .Some(body_pc) = lower_ebnf_node(mut b, ast, rule_entry_pcs.view_of(), r_root, PC_END) else { return .None };
         b.insts[rule_entry_pcs[i].to_u64()] = Inst.Jump { target: body_pc };
     };
+
+    if b.err_code == 0 && !b.has_forks && ebnf_patseg_overlaps_follow(
+        b, first_rule_pc, first_ct_node, n_rules, start_rule.to_u64(), next_pc,
+    ) is .Overlap {
+        b.has_forks = true
+    }
 
     let start_pc: u32 = rule_entry_pcs[start_rule.to_u64()];
     if next_pc == PC_END {

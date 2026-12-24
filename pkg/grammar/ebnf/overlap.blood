@@ -1,0 +1,546 @@
+/// Follow-set overlap check for variable-length EBNF single-byte `Inst.PatSeg` repetitions.
+namespace grammar
+
+priv const BM_EMPTY: [u64; 4] = [0; 4]
+priv const BM_ALL: [u64; 4] = [
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+    0xffff_ffff_ffff_ffff,
+]
+priv const EBNF_OVERLAP_WORK_LIMIT: u64 = 1_048_576
+priv const EBNF_FIRST_STEP_LIMIT: u64 = 64
+
+@derive(Copy, Eq)
+priv enum EbnfNullable {
+    No,
+    Yes,
+}
+
+@derive(Copy, Eq)
+priv enum EbnfOverlap {
+    Disjoint,
+    Overlap,
+}
+
+@derive(Copy, Eq)
+priv enum EbnfPcFirstKind {
+    Exact,
+    NeedsFull,
+}
+
+@derive(Copy)
+priv struct EbnfPcFirst {
+    priv bytes: [u64; 4]
+    priv kind: EbnfPcFirstKind
+}
+
+@derive(Copy, Eq)
+priv enum EbnfCtrieExit {
+    Dead,
+    Target(u32),
+    Ambiguous,
+}
+
+priv struct EbnfRuleQueue {
+    priv items: Vec<u32>
+    priv in_queue: Vec<u8>
+    priv head: u64
+    priv tail: u64
+    priv count: u64
+}
+
+/// Allocate a deduplicated FIFO queue for rule indices in `0..n_rules`.
+priv fn ebnf_rule_queue_new(n_rules: u64) -> EbnfRuleQueue {
+    EbnfRuleQueue {
+        items: Vec.filled<u32>(n_rules, 0),
+        in_queue: Vec.filled<u8>(n_rules, 0),
+        head: 0,
+        tail: 0,
+        count: 0,
+    }
+}
+
+/// Enqueue `rule_idx` if it is not already queued.
+priv fn ebnf_rule_queue_push(mut q: EbnfRuleQueue, rule_idx: u32) {
+    let ru = rule_idx.to_u64()
+    if q.in_queue[ru] != 0 { return }
+    q.in_queue[ru] = 1
+    q.items[q.tail] = rule_idx
+    q.tail += 1
+    if q.tail == q.items.len() { q.tail = 0 }
+    q.count += 1
+}
+
+/// Pop the next queued rule index, or return `.None` when empty.
+priv fn ebnf_rule_queue_pop(mut q: EbnfRuleQueue) -> Option<u32> {
+    if q.count == 0 { return .None }
+    let rule_idx = q.items[q.head]
+    q.head += 1
+    if q.head == q.items.len() { q.head = 0 }
+    q.count -= 1
+    q.in_queue[rule_idx.to_u64()] = 0
+    .Some(rule_idx)
+}
+
+@inline
+priv fn bm_or(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
+}
+
+@inline
+priv fn bm_overlaps(a: [u64; 4], b: [u64; 4]) -> bool {
+    ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3])) != 0
+}
+
+@inline
+priv fn bm_is_empty(a: [u64; 4]) -> bool {
+    (a[0] | a[1] | a[2] | a[3]) == 0
+}
+
+@inline
+priv fn bm_singleton(byte: u8) -> [u64; 4] {
+    let bm = BM_EMPTY
+    bm_set_raw(mut bm, byte)
+    bm
+}
+
+/// Collect the root outgoing bytes of `ChoiceTrie` `root`, charging `work` for scanned edges
+/// and returning `.None` if malformed, nullable, or over budget.
+priv fn ebnf_ctrie_first(b: Builder, root: u32, mut work: u64) -> Option<[u64; 4]> {
+    if root.to_u64() >= b.ct_nodes.len() { return .None }
+    let node = b.ct_nodes[root.to_u64()]
+    if node.target_pc >= 0 || node.push_ret_pc >= 0 { return .None }
+    let eoff = node.edge_off.to_u64()
+    let elen = node.edge_len.to_u64()
+    if elen > 256 || eoff + elen > b.ct_edges.len()
+        || EBNF_OVERLAP_WORK_LIMIT - work < elen
+    {
+        return .None
+    }
+    work += elen
+    let bm = BM_EMPTY
+    for k in 0..elen {
+        bm_set_raw(mut bm, b.ct_edges[eoff + k].byte)
+    }
+    .Some(bm)
+}
+
+/// Find the unique exit target of `ChoiceTrie` `root`, charging every visited node and edge.
+priv fn ebnf_ctrie_exit(
+    b: Builder,
+    root: u32,
+    mut stack: Vec<u32>,
+    mut work: u64,
+) -> EbnfCtrieExit {
+    stack.clear()
+    stack.push(root)
+    let found: i32 = -1
+    while stack.len() > 0 {
+        let nid = (stack.pop() ?? return .Ambiguous).to_u64()
+        if nid >= b.ct_nodes.len() { return .Ambiguous }
+        let node = b.ct_nodes[nid]
+        let eoff = node.edge_off.to_u64()
+        let elen = node.edge_len.to_u64()
+        let cost = 1 + elen
+        if elen > 256 || eoff + elen > b.ct_edges.len()
+            || EBNF_OVERLAP_WORK_LIMIT - work < cost
+        {
+            return .Ambiguous
+        }
+        work += cost
+        if node.push_ret_pc >= 0 { return .Ambiguous }
+        if node.target_pc >= 0 {
+            if found < 0 {
+                found = node.target_pc
+            } else if found != node.target_pc {
+                return .Ambiguous
+            }
+        }
+        for k in 0..elen {
+            let child = b.ct_edges[eoff + k].child
+            if child.to_u64() >= b.ct_nodes.len() { return .Ambiguous }
+            stack.push(child)
+        }
+    }
+    if found < 0 { .Dead } else { .Target(found.to_u32()) }
+}
+
+/// Walk up to `EBNF_FIRST_STEP_LIMIT` instructions from `start_pc` to collect first bytes,
+/// charging `work` for every step and scanned `ChoiceTrie` edge. When `end_first` is `.Some(ef)`,
+/// reaching `PC_END` merges `ef`; otherwise `PC_END` returns `.NeedsFull`.
+priv fn ebnf_pc_first(
+    b: Builder,
+    start_pc: u32,
+    end_first: Option<EbnfPcFirst>,
+    mut work: u64,
+) -> EbnfPcFirst {
+    let acc = BM_EMPTY
+    let pc = start_pc
+    for _ in 0..EBNF_FIRST_STEP_LIMIT {
+        if pc == PC_EOF { return EbnfPcFirst { bytes: acc, kind: .Exact } }
+        if pc == PC_END {
+            if end_first is .Some(ef) {
+                return EbnfPcFirst { bytes: bm_or(acc, ef.bytes), kind: ef.kind }
+            }
+            return EbnfPcFirst { bytes: acc, kind: .NeedsFull }
+        }
+        if work >= EBNF_OVERLAP_WORK_LIMIT {
+            return EbnfPcFirst { bytes: acc, kind: .NeedsFull }
+        }
+        work += 1
+        if pc.to_u64() >= b.insts.len() {
+            return EbnfPcFirst { bytes: BM_ALL, kind: .Exact }
+        }
+        match b.insts[pc.to_u64()] {
+            .Eof => { return EbnfPcFirst { bytes: acc, kind: .Exact } }
+            .Jump { target } => { pc = target }
+            .Lit { off, len, next } => {
+                if len == 0 {
+                    pc = next
+                } else if off.to_u64() < b.lits.len() {
+                    bm_set_raw(mut acc, b.lits[off.to_u64()])
+                    return EbnfPcFirst { bytes: acc, kind: .Exact }
+                } else {
+                    return EbnfPcFirst { bytes: BM_ALL, kind: .Exact }
+                }
+            }
+            .PatSeg { bitmap, min_len, max_len, next } => {
+                if max_len > 0 { acc = bm_or(acc, bitmap) }
+                if min_len > 0 && max_len > 0 {
+                    return EbnfPcFirst { bytes: acc, kind: .Exact }
+                }
+                pc = next
+            }
+            .ChoiceTrie { root } => {
+                if root.to_u64() >= b.ct_nodes.len() {
+                    return EbnfPcFirst { bytes: BM_ALL, kind: .Exact }
+                }
+                let node = b.ct_nodes[root.to_u64()]
+                if node.push_ret_pc >= 0 {
+                    return EbnfPcFirst { bytes: acc, kind: .NeedsFull }
+                }
+                let eoff = node.edge_off.to_u64()
+                let elen = node.edge_len.to_u64()
+                if elen > 256 || eoff + elen > b.ct_edges.len() {
+                    return EbnfPcFirst { bytes: BM_ALL, kind: .Exact }
+                }
+                if EBNF_OVERLAP_WORK_LIMIT - work < elen {
+                    return EbnfPcFirst { bytes: acc, kind: .NeedsFull }
+                }
+                work += elen
+                for k in 0..elen {
+                    bm_set_raw(mut acc, b.ct_edges[eoff + k].byte)
+                }
+                if node.target_pc >= 0 {
+                    pc = node.target_pc.to_u32()
+                } else {
+                    return EbnfPcFirst { bytes: acc, kind: .Exact }
+                }
+            }
+            .Call => { return EbnfPcFirst { bytes: acc, kind: .NeedsFull } }
+            .End | .Fork | .Ws | .ObjOpen | .ObjAfter
+                | .DynObjOpen | .DynObjKey | .DynObjAfter | .DynExtraKey
+                | .ArrayOpen | .ArrayAfter | .Str | .PatStr | .Dfa
+                | .Int | .Num | .AnyVal | .TagDispatch => {
+                return EbnfPcFirst { bytes: BM_ALL, kind: .Exact }
+            }
+        }
+    }
+    EbnfPcFirst { bytes: acc, kind: .NeedsFull }
+}
+
+/// Check whether `b.insts[first_rule_pc..]` contains a reachable variable-length `Inst.PatSeg`
+/// whose bitmap overlaps a byte that can follow it (including across rules and into `next_pc`).
+/// Requires `b.err_code == 0`, `!b.has_forks`, rule entry jumps contiguous at
+/// `first_rule_pc..first_rule_pc + n_rules`, newly emitted `ChoiceTrie` nodes starting at
+/// `first_ct_node`, and `next_pc` already emitted and patched.
+priv fn ebnf_patseg_overlaps_follow(
+    b: Builder,
+    first_rule_pc: u64,
+    first_ct_node: u64,
+    n_rules: u64,
+    start_rule: u64,
+    next_pc: u32,
+) -> EbnfOverlap {
+    let n_insts = b.insts.len()
+    let body_start = first_rule_pc + n_rules
+    let saw_var_patseg = false
+    let allow_fast = n_rules == 1
+    let saw_ctrie = false
+    for pc in first_rule_pc..n_insts {
+        match b.insts[pc] {
+            .PatSeg { bitmap, min_len, max_len, .. } => {
+                if max_len > min_len && !bm_is_empty(bitmap) { saw_var_patseg = true }
+            }
+            .ChoiceTrie => { saw_ctrie = true }
+            .Eof | .End | .Jump | .Lit => ()
+            .Call | .Fork | .Ws | .ObjOpen | .ObjAfter
+                | .DynObjOpen | .DynObjKey | .DynObjAfter | .DynExtraKey
+                | .ArrayOpen | .ArrayAfter | .Str | .PatStr | .Dfa
+                | .Int | .Num | .AnyVal | .TagDispatch => { allow_fast = false }
+        }
+    }
+    if !saw_var_patseg { return .Disjoint }
+
+    if allow_fast && saw_ctrie {
+        for ni in first_ct_node..b.ct_nodes.len() {
+            if b.ct_nodes[ni].push_ret_pc >= 0 { allow_fast = false; break }
+        }
+    }
+
+    let work: u64 = 0
+    let next_fs = ebnf_pc_first(b, next_pc, .None, mut work)
+    let next_follow = if next_fs.kind is .Exact { next_fs.bytes } else { BM_ALL }
+    let next_end = EbnfPcFirst { bytes: next_follow, kind: .Exact }
+
+    // Zero-allocation fast path for call-free single-rule grammars (all PCs belong to `root`,
+    // and `PC_END` can only return to `next_pc`).
+    if allow_fast {
+        let all_exact = for pc in body_start..n_insts {
+            if b.insts[pc] is .PatSeg { bitmap, min_len, max_len, next } {
+                if max_len > min_len && !bm_is_empty(bitmap) {
+                    let fs = ebnf_pc_first(b, next, .Some(next_end), mut work)
+                    if bm_overlaps(bitmap, fs.bytes) { return .Overlap }
+                    if fs.kind is .NeedsFull { break false }
+                }
+            }
+        } else {
+            true
+        }
+        if all_exact { return .Disjoint }
+    }
+
+    // Collect reachable rules and each rule's strictly-descending linear IR chain.
+    let rule_reach = Vec.filled<u8>(n_rules, 0)
+    let reach_rules: Vec<u32> = [start_rule.to_u32()]
+    rule_reach[start_rule] = 1
+    let chain_off = Vec.filled<u32>(n_rules, 0)
+    let chain_end = Vec.filled<u32>(n_rules, 0)
+    let chain_pcs: Vec<u32> = []
+    let edge_stamp = Vec.filled<u32>(n_rules, 0)
+    let edge_from: Vec<u32> = []
+    let edge_to: Vec<u32> = []
+    let ct_stack: Vec<u32> = []
+    let has_reach_var = false
+    let ri: u64 = 0
+    while ri < reach_rules.len() {
+        let r = reach_rules[ri]
+        ri += 1
+        let ru = r.to_u64()
+        let stamp = r + 1
+        chain_off[ru] = chain_pcs.len().to_u32()
+        let .Jump { target: entry_target } = b.insts[first_rule_pc + ru] else { return .Overlap }
+        let pc_u32 = entry_target
+        let prev_body = n_insts
+        loop {
+            if pc_u32 == PC_END || pc_u32 == PC_EOF { break }
+            if work >= EBNF_OVERLAP_WORK_LIMIT { return .Overlap }
+            work += 1
+            let pc = pc_u32.to_u64()
+            if pc >= first_rule_pc && pc < body_start {
+                let d = (pc - first_rule_pc).to_u32()
+                let du = d.to_u64()
+                if rule_reach[du] == 0 {
+                    rule_reach[du] = 1
+                    reach_rules.push(d)
+                }
+                if edge_stamp[du] != stamp {
+                    edge_stamp[du] = stamp
+                    edge_from.push(d)
+                    edge_to.push(r)
+                }
+                chain_pcs.push(pc_u32)
+                break
+            }
+            if pc < body_start || pc >= prev_body { return .Overlap }
+            prev_body = pc
+            match b.insts[pc] {
+                .Jump { target } => { pc_u32 = target }
+                .Lit { len, next, .. } => {
+                    if len > 0 { chain_pcs.push(pc_u32) }
+                    pc_u32 = next
+                }
+                .PatSeg { bitmap, min_len, max_len, next } => {
+                    if max_len > min_len && !bm_is_empty(bitmap) { has_reach_var = true }
+                    if max_len > 0 { chain_pcs.push(pc_u32) }
+                    pc_u32 = next
+                }
+                .Call { callee, ret } => {
+                    let cu = callee.to_u64()
+                    if cu < first_rule_pc || cu >= body_start { return .Overlap }
+                    let d = (cu - first_rule_pc).to_u32()
+                    let du = d.to_u64()
+                    if rule_reach[du] == 0 {
+                        rule_reach[du] = 1
+                        reach_rules.push(d)
+                    }
+                    if edge_stamp[du] != stamp {
+                        edge_stamp[du] = stamp
+                        edge_from.push(d)
+                        edge_to.push(r)
+                    }
+                    chain_pcs.push(pc_u32)
+                    pc_u32 = ret
+                }
+                .ChoiceTrie { root } => {
+                    chain_pcs.push(pc_u32)
+                    match ebnf_ctrie_exit(b, root, mut ct_stack, mut work) {
+                        .Dead => { break }
+                        .Target(target) => { pc_u32 = target }
+                        .Ambiguous => { return .Overlap }
+                    }
+                }
+                .Eof | .End | .Fork | .Ws | .ObjOpen | .ObjAfter
+                    | .DynObjOpen | .DynObjKey | .DynObjAfter | .DynExtraKey
+                    | .ArrayOpen | .ArrayAfter | .Str | .PatStr | .Dfa
+                    | .Int | .Num | .AnyVal | .TagDispatch => { return .Overlap }
+            }
+        }
+        chain_end[ru] = chain_pcs.len().to_u32()
+    }
+    if !has_reach_var { return .Disjoint }
+
+    // Build callee -> caller CSR for rule-level `FIRST` propagation (reuse `edge_stamp` as cursor).
+    let caller_off = Vec.filled<u32>(n_rules + 1, 0)
+    for ei in 0..edge_from.len() { caller_off[edge_from[ei].to_u64() + 1] += 1 }
+    for i in 0..n_rules { caller_off[i + 1] += caller_off[i] }
+    for i in 0..n_rules { edge_stamp[i] = caller_off[i] }
+    let caller_dst = Vec.filled<u32>(edge_from.len(), 0)
+    for ei in 0..edge_from.len() {
+        let d = edge_from[ei].to_u64()
+        caller_dst[edge_stamp[d].to_u64()] = edge_to[ei]
+        edge_stamp[d] += 1
+    }
+
+    let rule_first = Vec.filled<[u64; 4]>(n_rules, BM_EMPTY)
+    let rule_null = Vec.filled<EbnfNullable>(n_rules, .No)
+    let queue = ebnf_rule_queue_new(n_rules)
+    let seed = reach_rules.len()
+    while seed > 0 {
+        seed -= 1
+        ebnf_rule_queue_push(mut queue, reach_rules[seed])
+    }
+    while ebnf_rule_queue_pop(mut queue) is .Some(r) {
+        let ru = r.to_u64()
+        let bytes = BM_EMPTY
+        let nullable: EbnfNullable = .Yes
+        for ci in chain_off[ru].to_u64()..chain_end[ru].to_u64() {
+            if work >= EBNF_OVERLAP_WORK_LIMIT { return .Overlap }
+            work += 1
+            let pc = chain_pcs[ci].to_u64()
+            if pc < body_start {
+                let du = pc - first_rule_pc
+                bytes = bm_or(bytes, rule_first[du])
+                if rule_null[du] is .No { nullable = .No; break }
+                continue
+            }
+            match b.insts[pc] {
+                .Lit { off, .. } => {
+                    if off.to_u64() >= b.lits.len() { return .Overlap }
+                    bm_set_raw(mut bytes, b.lits[off.to_u64()])
+                    nullable = .No
+                    break
+                }
+                .PatSeg { bitmap, min_len, .. } => {
+                    bytes = bm_or(bytes, bitmap)
+                    if min_len > 0 { nullable = .No; break }
+                }
+                .Call { callee, .. } => {
+                    let du = callee.to_u64() - first_rule_pc
+                    bytes = bm_or(bytes, rule_first[du])
+                    if rule_null[du] is .No { nullable = .No; break }
+                }
+                .ChoiceTrie { root } => {
+                    let .Some(bm) = ebnf_ctrie_first(b, root, mut work) else { return .Overlap }
+                    bytes = bm_or(bytes, bm)
+                    nullable = .No
+                    break
+                }
+                _ => { return .Overlap }
+            }
+        }
+        if nullable != rule_null[ru] || !bm4_eq(rule_first[ru], bytes) {
+            rule_null[ru] = nullable
+            rule_first[ru] = bytes
+            let cs = caller_off[ru].to_u64()
+            let ce = caller_off[ru + 1].to_u64()
+            if EBNF_OVERLAP_WORK_LIMIT - work < ce - cs { return .Overlap }
+            work += ce - cs
+            for ei in cs..ce { ebnf_rule_queue_push(mut queue, caller_dst[ei]) }
+        }
+    }
+
+    let rule_follow = Vec.filled<[u64; 4]>(n_rules, BM_EMPTY)
+    rule_follow[start_rule] = next_follow
+    let seen_follow = Vec.filled<u8>(n_rules, 0)
+    for idx in 0..reach_rules.len() { ebnf_rule_queue_push(mut queue, reach_rules[idx]) }
+    while ebnf_rule_queue_pop(mut queue) is .Some(r) {
+        let ru = r.to_u64()
+        let revisit = seen_follow[ru] != 0
+        seen_follow[ru] = 1
+        let cur = rule_follow[ru]
+        let lo = chain_off[ru].to_u64()
+        let ci = chain_end[ru].to_u64()
+        while ci > lo {
+            ci -= 1
+            if work >= EBNF_OVERLAP_WORK_LIMIT { return .Overlap }
+            work += 1
+            let pc = chain_pcs[ci].to_u64()
+            if pc < body_start {
+                let d = (pc - first_rule_pc).to_u32()
+                let du = d.to_u64()
+                let merged = bm_or(rule_follow[du], cur)
+                if !bm4_eq(rule_follow[du], merged) {
+                    rule_follow[du] = merged
+                    ebnf_rule_queue_push(mut queue, d)
+                }
+                if rule_null[du] is .Yes {
+                    cur = bm_or(rule_first[du], cur)
+                } else {
+                    if revisit { break }
+                    cur = rule_first[du]
+                }
+                continue
+            }
+            match b.insts[pc] {
+                .PatSeg { bitmap, min_len, max_len, .. } => {
+                    if max_len > min_len && bm_overlaps(bitmap, cur) { return .Overlap }
+                    if min_len > 0 {
+                        if revisit { break }
+                        cur = bitmap
+                    } else {
+                        cur = bm_or(bitmap, cur)
+                    }
+                }
+                .Lit { off, .. } => {
+                    if revisit { break }
+                    if off.to_u64() >= b.lits.len() { return .Overlap }
+                    cur = bm_singleton(b.lits[off.to_u64()])
+                }
+                .ChoiceTrie { root } => {
+                    if revisit { break }
+                    let .Some(bm) = ebnf_ctrie_first(b, root, mut work) else { return .Overlap }
+                    cur = bm
+                }
+                .Call { callee, .. } => {
+                    let d = (callee.to_u64() - first_rule_pc).to_u32()
+                    let du = d.to_u64()
+                    let merged = bm_or(rule_follow[du], cur)
+                    if !bm4_eq(rule_follow[du], merged) {
+                        rule_follow[du] = merged
+                        ebnf_rule_queue_push(mut queue, d)
+                    }
+                    if rule_null[du] is .Yes {
+                        cur = bm_or(rule_first[du], cur)
+                    } else {
+                        if revisit { break }
+                        cur = rule_first[du]
+                    }
+                }
+                _ => { return .Overlap }
+            }
+        }
+    }
+    .Disjoint
+}

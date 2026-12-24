@@ -1,0 +1,267 @@
+/// Regression tests for EBNF character-class repetitions overlapping following bytes.
+namespace grammar
+
+priv fn ebnf_class_repeat_make_vocab(dialect: u32) -> u64 {
+    let offs: Vec<u32> = [0]
+    let data: Vec<u8> = []
+    for b in b"<eos>" { data.push(b) }
+    offs.push(data.len().to_u32())
+    for bi in 0..256 {
+        data.push(bi.to_u8())
+        offs.push(data.len().to_u32())
+    }
+    let stops: [u32; 1] = [0]
+    let no_sp: [u32; 0] = []
+    impl_vocab_new_ex(
+        offs.view_of(), data.view_of(), stops, no_sp, 257, FLAG_ZERO_TAIL_PAD, dialect,
+    )
+}
+
+priv fn ebnf_class_repeat_compile(vh: u64, src: [u8]) -> u64 {
+    let err: [i32; 1] = [0]
+    let gh = impl_compile_ebnf_ex(vh, src, b"root", mut err)
+    assert gh != 0
+    assert err[0] == BG_OK
+    gh
+}
+
+priv fn ebnf_class_repeat_accepts(mh: u64, input: [u8]) -> bool {
+    assert impl_matcher_reset(mh) == BG_OK
+    if impl_matcher_accept_bytes(mh, input) != 1 { return false }
+    impl_matcher_is_complete(mh) == 1
+}
+
+test "ebnf class repetition gives characters back across all dialects" {
+    let srcs: [[u8]; 10] = [
+        b"root ::= [a-z ]+ \"end\"",
+        b"root ::= [0-9]+ \"0\"",
+        b"root ::= [a-b]? \"ac\"",
+        b"root ::= [a-b]{1,3} \"ac\"",
+        b"root ::= ([a-b]+){2}",
+        b"root ::= [a-z]+ [0-9]? \"end\"",
+        b"root ::= word \"end\"\nword ::= [a-z ]+",
+        b"root ::= [a-z]+ tail\ntail ::= \"end\"",
+        b"root ::= [a-z]+ (\"end\" | \"exit\")",
+        b"root ::= [a-z]+ \",\"{0} \"a\"",
+    ]
+    let goods: [[u8]; 10] = [
+        b"the end", b"10", b"ac", b"aac", b"aa", b"theend", b"the end", b"theend", b"theexit",
+        b"ba",
+    ]
+    let bads: [[u8]; 10] = [
+        b"end", b"0", b"aaac", b"ac", b"a", b"end", b"end", b"end", b"exit", b"a",
+    ]
+
+    for dialect in [DIALECT_XGRAMMAR, DIALECT_LLGUIDANCE, DIALECT_RFC8259] {
+        let vh = ebnf_class_repeat_make_vocab(dialect)
+        assert vh != 0
+        defer impl_vocab_free(vh)
+
+        for idx in 0..srcs.len() {
+            let gh = ebnf_class_repeat_compile(vh, srcs[idx])
+            defer impl_grammar_free(gh)
+            assert impl_grammar_has_forks(gh) == 1
+            let mh = impl_matcher_new(gh)
+            assert mh != 0
+            defer impl_matcher_free(mh)
+            assert ebnf_class_repeat_accepts(mh, goods[idx])
+            assert !ebnf_class_repeat_accepts(mh, bads[idx])
+        }
+
+        let gh_q = ebnf_class_repeat_compile(vh, b"root ::= [a-b]? \"ac\"")
+        defer impl_grammar_free(gh_q)
+        let mh_q = impl_matcher_new(gh_q)
+        assert mh_q != 0
+        defer impl_matcher_free(mh_q)
+        assert ebnf_class_repeat_accepts(mh_q, b"aac")
+        assert !ebnf_class_repeat_accepts(mh_q, b"c")
+
+        let gh_opt = ebnf_class_repeat_compile(vh, b"root ::= [a-b]{1,3} \"ac\"")
+        defer impl_grammar_free(gh_opt)
+        let mh_opt = impl_matcher_new(gh_opt)
+        assert mh_opt != 0
+        defer impl_matcher_free(mh_opt)
+        assert ebnf_class_repeat_accepts(mh_opt, b"aabac")
+        assert !ebnf_class_repeat_accepts(mh_opt, b"aaabac")
+
+        let gh_end = ebnf_class_repeat_compile(vh, b"root ::= [a-z ]+ \"end\"")
+        defer impl_grammar_free(gh_end)
+        let mh_end = impl_matcher_new(gh_end)
+        assert mh_end != 0
+        defer impl_matcher_free(mh_end)
+        let mw = impl_vocab_mask_words(vh).to_u64()
+        let mask = Vec.filled<u32>(mw, 0)
+        assert impl_matcher_accept_bytes(mh_end, b"the en") == 1
+        assert impl_matcher_is_complete(mh_end) == 0
+        assert impl_matcher_fill_bitmask(mh_end, mut mask.items.slice_mut(0, mw)) == BG_OK
+        assert mask_bit(mask.view_of(), byte_tok_id('d').to_u32())
+        assert impl_matcher_accept_token(mh_end, byte_tok_id('d')) == 1
+        assert impl_matcher_is_complete(mh_end) == 1
+    }
+}
+
+test "ebnf class repetition preserves determinism and handles rules and continuations" {
+    let vh = ebnf_class_repeat_make_vocab(DIALECT_XGRAMMAR)
+    assert vh != 0
+    defer impl_vocab_free(vh)
+
+    let det_grammars: [[u8]; 10] = [
+        b"root ::= [a-z]+ \",\" [a-z]+",
+        b"root ::= [a-z]+",
+        b"root ::= [a-z]{3} \"abc\"",
+        b"root ::= ([a-b]+ \",\"){2}",
+        b"root ::= word \",\"\nword ::= [a-z]+",
+        b"root ::= [a-z]+ sep\nsep ::= \",\"",
+        b"root ::= [a-z]+ (\",\" | \";\")",
+        b"root ::= [a-z]+ \"a\"{0} \",\"",
+        b"root ::= [a-z]+\nunused ::= [a-z]+ \"end\"",
+        b"root ::= [a-z]+ a \"z\"\na ::= b\nb ::= a",
+    ]
+    for src in det_grammars {
+        let gh = ebnf_class_repeat_compile(vh, src)
+        defer impl_grammar_free(gh)
+        assert impl_grammar_has_forks(gh) == 0
+    }
+
+    let fork_grammars: [[u8]; 4] = [
+        b"root ::= a \"end\"\na ::= b\nb ::= [a-z]+",
+        b"root ::= [a-z]+ root",
+        b"root ::= [a-z]+ r \"z\"\nr ::= s\ns ::= \"\"",
+        b"root ::= (\"a\" | \"b\") [a-z]+ \"end\"",
+    ]
+    for src in fork_grammars {
+        let gh = ebnf_class_repeat_compile(vh, src)
+        defer impl_grammar_free(gh)
+        assert impl_grammar_has_forks(gh) == 1
+    }
+
+    let gh_null = ebnf_class_repeat_compile(vh, b"root ::= [a-z]+ gap \"z\"\ngap ::= \"\"")
+    defer impl_grammar_free(gh_null)
+    let mh_null = impl_matcher_new(gh_null)
+    assert mh_null != 0
+    defer impl_matcher_free(mh_null)
+    assert ebnf_class_repeat_accepts(mh_null, b"az")
+    assert !ebnf_class_repeat_accepts(mh_null, b"z")
+
+    let other_srcs: [[u8]; 5] = [
+        b"root ::= \"a\"+ \"a\"",
+        b"root ::= \"a\"? \"ab\"",
+        b"root ::= (\"a\" | \"b\")+ \"a\"",
+        b"root ::= .+ \"end\"",
+        b"root ::= [^,]+ \"end\"",
+    ]
+    let other_goods: [[u8]; 5] = [b"aa", b"ab", b"ba", b"hi end", b"hi end"]
+    for idx in 0..other_srcs.len() {
+        let gh = ebnf_class_repeat_compile(vh, other_srcs[idx])
+        defer impl_grammar_free(gh)
+        let mh = impl_matcher_new(gh)
+        assert mh != 0
+        defer impl_matcher_free(mh)
+        assert ebnf_class_repeat_accepts(mh, other_goods[idx])
+    }
+
+    // Continuation-PC checks: literal, empty literal + nullable PatSeg, ChoiceTrie, and PC_END.
+    let b_disj = new_builder(1, DIALECT_XGRAMMAR, 0)
+    let end_disj = emit_lit_bytes(mut b_disj, b"</tag>", PC_EOF)
+    assert compile_ebnf_into_builder(mut b_disj, b"root ::= [a-z]+", "root", end_disj) is .Some
+    assert !b_disj.has_forks
+
+    let b_ov = new_builder(1, DIALECT_XGRAMMAR, 0)
+    let end_ov = emit_lit_bytes(mut b_ov, b"</tag>", PC_EOF)
+    assert compile_ebnf_into_builder(mut b_ov, b"root ::= [a-z<]+", "root", end_ov) is .Some
+    assert b_ov.has_forks
+
+    let b_nul = new_builder(1, DIALECT_XGRAMMAR, 0)
+    let tail_lit = emit_lit_bytes(mut b_nul, b"z", PC_EOF)
+    let empty_lit = emit_lit_bytes(mut b_nul, b"", tail_lit)
+    let opt_bm = bm_singleton('0')
+    let opt_seg = emit_inst(
+        mut b_nul, Inst.PatSeg { bitmap: opt_bm, min_len: 0, max_len: 1, next: empty_lit },
+    )
+    assert compile_ebnf_into_builder(mut b_nul, b"root ::= [a-z]+", "root", opt_seg) is .Some
+    assert b_nul.has_forks
+
+    let b_esc = new_builder(1, DIALECT_XGRAMMAR, 0)
+    assert compile_ebnf_into_builder(mut b_esc, b"root ::= [a-z]+", "root", PC_END) is .Some
+    assert b_esc.has_forks
+
+    let b_ct_disj = new_builder(1, DIALECT_XGRAMMAR, 0)
+    let specs_disj: [BranchSpec; 2] = [
+        BranchSpec { off: 0, len: 1, prop_idx: -1, target_pc: PC_EOF.to_i32(), push_ret_pc: -1 },
+        BranchSpec { off: 1, len: 1, prop_idx: -1, target_pc: PC_EOF.to_i32(), push_ret_pc: -1 },
+    ]
+    let ct_disj_root = build_choice_trie(mut b_ct_disj, b",;", specs_disj)
+    let ct_disj_pc = emit_inst(mut b_ct_disj, Inst.ChoiceTrie { root: ct_disj_root })
+    assert compile_ebnf_into_builder(mut b_ct_disj, b"root ::= [a-z]+", "root", ct_disj_pc) is .Some
+    assert !b_ct_disj.has_forks
+
+    let b_ct_ov = new_builder(1, DIALECT_XGRAMMAR, 0)
+    let specs_ov: [BranchSpec; 2] = [
+        BranchSpec { off: 0, len: 1, prop_idx: -1, target_pc: PC_EOF.to_i32(), push_ret_pc: -1 },
+        BranchSpec { off: 1, len: 1, prop_idx: -1, target_pc: PC_EOF.to_i32(), push_ret_pc: -1 },
+    ]
+    let ct_ov_root = build_choice_trie(mut b_ct_ov, b",e", specs_ov)
+    let ct_ov_pc = emit_inst(mut b_ct_ov, Inst.ChoiceTrie { root: ct_ov_root })
+    assert compile_ebnf_into_builder(mut b_ct_ov, b"root ::= [a-z]+", "root", ct_ov_pc) is .Some
+    assert b_ct_ov.has_forks
+
+    let b_ct_null = new_builder(1, DIALECT_XGRAMMAR, 0)
+    let lit_z = emit_lit_bytes(mut b_ct_null, b"z", PC_EOF)
+    let specs_null: [BranchSpec; 1] = [
+        BranchSpec { off: 0, len: 1, prop_idx: -1, target_pc: PC_EOF.to_i32(), push_ret_pc: -1 },
+    ]
+    let ct_null_root = build_choice_trie(mut b_ct_null, b",", specs_null)
+    b_ct_null.ct_nodes[ct_null_root.to_u64()].target_pc = lit_z.to_i32()
+    let ct_null_pc = emit_inst(mut b_ct_null, Inst.ChoiceTrie { root: ct_null_root })
+    assert compile_ebnf_into_builder(mut b_ct_null, b"root ::= [a-z]+", "root", ct_null_pc) is .Some
+    assert b_ct_null.has_forks
+
+    let b_ct_ret = new_builder(1, DIALECT_XGRAMMAR, 0)
+    let first_ct = b_ct_ret.ct_nodes.len()
+    let first_pc = b_ct_ret.insts.len()
+    let rule_pc = emit_inst(mut b_ct_ret, Inst.End)
+    let lit_ret = emit_lit_bytes(mut b_ct_ret, b"a", PC_END)
+    let seg_bm = bm_singleton('a')
+    let seg_pc = emit_inst(
+        mut b_ct_ret, Inst.PatSeg { bitmap: seg_bm, min_len: 1, max_len: NO_BOUND, next: PC_END },
+    )
+    let specs_ret: [BranchSpec; 2] = [
+        BranchSpec {
+            off: 0, len: 1, prop_idx: -1, target_pc: rule_pc.to_i32(),
+            push_ret_pc: lit_ret.to_i32(),
+        },
+        BranchSpec { off: 1, len: 1, prop_idx: -1, target_pc: seg_pc.to_i32(), push_ret_pc: -1 },
+    ]
+    let ct_ret_root = build_choice_trie(mut b_ct_ret, b"xy", specs_ret)
+    let ct_ret_pc = emit_inst(mut b_ct_ret, Inst.ChoiceTrie { root: ct_ret_root })
+    b_ct_ret.insts[rule_pc.to_u64()] = Inst.Jump { target: ct_ret_pc }
+    assert ebnf_patseg_overlaps_follow(b_ct_ret, first_pc, first_ct, 1, 0, PC_EOF) is .Overlap
+
+    let tag_disj: Vec<u8> = []
+    let tag_disj_parts: [[u8]; 3] = [
+        b"{\"type\":\"structural_tag\",\"format\":{\"type\":\"tag\",",
+        b"\"begin\":\"<t>\",\"grammar\":\"root ::= [a-z]+\",",
+        b"\"end\":\"</t>\"}}",
+    ]
+    for part in tag_disj_parts { for b in part { tag_disj.push(b) } }
+    let gh_td = impl_compile_structural_tag(vh, tag_disj.view_of(), 0)
+    assert gh_td != 0
+    defer impl_grammar_free(gh_td)
+    assert impl_grammar_has_forks(gh_td) == 0
+
+    let tag_ov: Vec<u8> = []
+    let tag_ov_parts: [[u8]; 3] = [
+        b"{\"type\":\"structural_tag\",\"format\":{\"type\":\"tag\",",
+        b"\"begin\":\"<t>\",\"grammar\":\"root ::= [a-z<]+\",",
+        b"\"end\":\"</t>\"}}",
+    ]
+    for part in tag_ov_parts { for b in part { tag_ov.push(b) } }
+    let gh_to = impl_compile_structural_tag(vh, tag_ov.view_of(), 0)
+    assert gh_to != 0
+    defer impl_grammar_free(gh_to)
+    assert impl_grammar_has_forks(gh_to) == 1
+    let mh_to = impl_matcher_new(gh_to)
+    assert mh_to != 0
+    defer impl_matcher_free(mh_to)
+    assert ebnf_class_repeat_accepts(mh_to, b"<t>a<</t>")
+}
