@@ -447,12 +447,30 @@ priv fn lt_next_link(
                     target: LinkTarget.Url(url),
                 })
             }
-        } else if lt_path_char(line.byte(i)) && lt_token_start(line, i) {
-            if lt_try_file(line, i, raw_cwd, mut cwd_cache, mut cwd_ready) is .Some(link) {
-                return .Some(link)
+        } else {
+            let byte = line.byte(i)
+            let is_path = false
+            let step: u64 = 1
+            if byte < 0x80 {
+                is_path = lt_ascii_path_char(byte)
+            } else {
+                let std.text.Decoded { c: cp, len: span } = std.text.decode_char(line, i)
+                if span > 0 {
+                    step = span
+                }
+                if lt_is_valid_multibyte(cp, span) {
+                    is_path = lt_non_ascii_path_scalar(cp)
+                }
             }
+            if is_path && lt_token_start(line, i) {
+                if lt_try_file(line, i, raw_cwd, mut cwd_cache, mut cwd_ready) is .Some(link) {
+                    return .Some(link)
+                }
+            }
+            i += step
+            continue
         }
-        i = i + 1u64
+        i += 1
     }
     .None
 }
@@ -552,25 +570,61 @@ priv fn lt_has_sep_or_known_ext(raw: str) -> bool {
     false
 }
 
-priv fn lt_path_char(b: u8) -> bool {
+priv fn lt_ascii_path_char(b: u8) -> bool {
     std.text.is_ascii_alnum(b)
-        || b == 95u8
-        || b == 45u8
-        || b == 46u8
-        || b == 47u8
-        || b == 92u8
-        || b == 126u8
-        || b == 64u8
-        || b == 43u8
-        || b == 37u8
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '/'
+        || b == '\\'
+        || b == '~'
+        || b == '@'
+        || b == '+'
+        || b == '%'
+}
+
+/// Whether `(cp, span)` decoded at a byte `>= 0x80` represents a valid multi-byte UTF-8 scalar
+/// rather than a 1- or 2-byte `U+FFFD` replacement for malformed input.
+priv fn lt_is_valid_multibyte(cp: u32, span: u64) -> bool {
+    span >= 2 && (cp != 0xFFFD || span == 3)
+}
+
+/// Whether a non-ASCII scalar may belong to a detected file path. Excludes hidden/control
+/// scalars, Unicode whitespace, general punctuation, terminal box-drawing/arrow/symbol blocks
+/// (matching `edit_unit`), guillemets, and CJK/fullwidth punctuation (keeping `々`/`〆`/`〇`).
+priv fn lt_non_ascii_path_scalar(cp: u32) -> bool {
+    if is_preview_hidden(cp) || std.text.is_whitespace(std.text.Char(cp)) {
+        return false
+    }
+    let cjk_punct = cp >= 0x3000 && cp <= 0x303F && !(cp >= 0x3005 && cp <= 0x3007)
+    let delim = cp == 0x00AB || cp == 0x00BB
+        || (cp >= 0x2000 && cp <= 0x206F)
+        || (cp >= 0x2190 && cp <= 0x2BFF)
+        || cjk_punct
+        || (cp >= 0xFF01 && cp <= 0xFF0F)
+        || (cp >= 0xFF1A && cp <= 0xFF20)
+        || (cp >= 0xFF3B && cp <= 0xFF40)
+        || (cp >= 0xFF5B && cp <= 0xFF65)
+    !delim
 }
 
 priv fn lt_token_start(line: str, at: u64) -> bool {
-    if at == 0u64 {
+    if at == 0 {
         return true
     }
-    let p: u8 = line.byte(at - 1u64)
-    !lt_path_char(p) && p != 58u8
+    let prev = line.byte(at - 1)
+    if prev < 0x80 {
+        return !lt_ascii_path_char(prev) && prev != ':'
+    }
+    let start = at - 1
+    while start > 0 && (line.byte(start) & 0xC0) == 0x80 && at - start < 4 {
+        start -= 1
+    }
+    let std.text.Decoded { c: cp, len: span } = std.text.decode_char(line, start)
+    if !lt_is_valid_multibyte(cp, span) || start + span != at {
+        return false
+    }
+    !lt_non_ascii_path_scalar(cp)
 }
 
 priv fn lt_url_prefix_len(line: str, at: u64) -> u64 {
@@ -676,17 +730,25 @@ priv fn lt_try_file(line: str, start: u64, raw_cwd: str, mut cwd_cache: str, mut
 }
 
 priv fn lt_path_end(line: str, start: u64) -> u64 {
-    let n: u64 = line.len()
-    let i: u64 = start
-    let scanning: bool = true
-    while i < n && scanning {
-        let b: u8 = line.byte(i)
-        if lt_path_char(b) {
-            i = i + 1u64
-        } else if b == 58u8 && i == start + 1u64 && std.text.is_ascii_alpha(line.byte(start)) && i + 1u64 < n && (line.byte(i + 1u64) == 92u8 || line.byte(i + 1u64) == 47u8) {
-            i = i + 1u64
+    let n = line.len()
+    let i = start
+    while i < n {
+        let b = line.byte(i)
+        if b < 0x80 {
+            let drive_colon = b == ':' && i == start + 1
+                && std.text.is_ascii_alpha(line.byte(start))
+                && i + 1 < n && (line.byte(i + 1) == '\\' || line.byte(i + 1) == '/')
+            if lt_ascii_path_char(b) || drive_colon {
+                i += 1
+            } else {
+                break
+            }
         } else {
-            scanning = false
+            let std.text.Decoded { c: cp, len: span } = std.text.decode_char(line, i)
+            if !lt_is_valid_multibyte(cp, span) || !lt_non_ascii_path_scalar(cp) {
+                break
+            }
+            i += span
         }
     }
     i
@@ -712,7 +774,8 @@ priv fn lt_path_ok(raw: str) -> bool {
         if !std.text.is_ascii_digit(b) {
             all_digits = false
         }
-        if std.text.is_ascii_alpha(b) || b == 47u8 || b == 92u8 || b == 95u8 || b == 126u8 || b == 46u8 {
+        if std.text.is_ascii_alpha(b) || b >= 0x80
+            || b == '/' || b == '\\' || b == '_' || b == '~' || b == '.' {
             has_anchor = true
         }
         i = i + 1u64
@@ -780,8 +843,8 @@ priv fn lt_parse_colon_suffix(line: str, start: u64, j: u64, raw: str, raw_cwd: 
         }
     }
     if end < n {
-        let b: u8 = line.byte(end)
-        if lt_path_char(b) {
+        let b = line.byte(end)
+        if lt_ascii_path_char(b) {
             return .None
         }
         if b == 58u8 && end + 1u64 < n && line.byte(end + 1u64) > 32u8 {
