@@ -142,10 +142,11 @@ priv fn lint_item_end(text: str, head: u64, heads: Map<str, Vec<u64>>, path: str
     if next > text.len() || !std.text.is_char_boundary(text, next) { text.len() } else { next }
 }
 
-/// `edit.after` in the file's own line ending: an all-CRLF file gains `@derive(Copy)\r\n`, never a
-/// bare `\n` line (V1's `ws_rewrite` keeps the same rule).
+/// Normalize a purely synthesized declaration edit (`edit.after`) to the file's dominant line
+/// ending (`"\r\n"` or `"\n"`), so an isolated CRLF inside one item cannot inject `"\r\n"` into
+/// a majority-LF file and a CRLF file never gains a bare `"\n"`. Never pass captured user spans.
 priv fn lint_fix_eol(after: str, eol: str) -> str {
-    if eol == "\r\n" { ws_normalize_eol(after, eol) } else { after.clone() }
+    ws_normalize_eol(after, eol)
 }
 
 /// Maximum in-memory fixpoint passes when nested or overlapping expression rewrites defer outer edits.

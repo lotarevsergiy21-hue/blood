@@ -299,8 +299,9 @@ test "lint --fix expression rewrites preserve embedded LF and CRLF in captured l
         assert ma1 == mixed_want
         assert mr2.code == 0u8 && ma2 == ma1 && mr2.text.contains("\"count\":0")
 
-        // 2. LF-only file whose raw string contains `\r\n` (so `ws_line_ending` chooses `\r\n`):
-        //    captured LF lines and literal bytes stay verbatim without introducing spurious `\r`.
+        // 2. LF-only file whose raw string contains `\r\n` (majority LF, so `ws_line_ending`
+        //    chooses `\n`; case 1 covers `\r\n` with LF captures): bytes stay verbatim without
+        //    adding spurious `\r`.
         let l_root = "$dir/lf-app"
         let l_db = "$dir/lf-db"
         b2b_put(l_root, "package.blood", "Package { name: \"app\", version: \"0.1.0\" }\n")
@@ -746,3 +747,68 @@ test "lint and lint --fix skip read-only external .blood/pkgs dependencies unles
         assert empty_ext.code == 0 && empty_ext.text.contains("\"def_name\":\"extdep.ExtBox\"")
     }
 }
+
+test "ws_line_ending picks dominant ending and lint --fix avoids CRLF in majority-LF files" {
+    assert ws_line_ending("") == "\n"
+    assert ws_line_ending("no newline") == "\n"
+    assert ws_line_ending("a\n") == "\n"
+    assert ws_line_ending("a\r\n") == "\r\n"
+    assert ws_line_ending("a\nb\nc\n") == "\n"
+    assert ws_line_ending("a\r\nb\r\nc\r\n") == "\r\n"
+    assert ws_line_ending("a\r\nb\nc\nd\n") == "\n"
+    assert ws_line_ending("a\nb\r\nc\r\nd\r\n") == "\r\n"
+    assert ws_line_ending("a\r\nb\n") == "\n"
+    assert ws_line_ending("a\rb\rc\r\nd\ne\n") == "\n"
+    assert ws_line_ending("a\r\r\nb\nc\n") == "\n"
+    assert ws_line_ending("a\r\r\nb\r\nc\n") == "\r\n"
+    assert lint_fix_eol("@derive(Copy)\n", "\r\n") == "@derive(Copy)\r\n"
+    assert lint_fix_eol("@derive(Copy)\r\n", "\n") == "@derive(Copy)\n"
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp_base = blood.drive_core.env_text("TMPDIR")
+        let base_dir = if tmp_base != "" { tmp_base } else { "/tmp" }
+        let dir = std.os.temp_dir(base_dir, "lft-eol-dom")?
+        defer { let _ = try std.os.remove_all(dir) }
+        let hash = blood.Hash { a: 0x45, b: 0x56, c: 0x67, d: 0x78 }
+        let id = blood.emit.BinaryIdentity.from_hash(hash, "")?
+        let pkg = "Package { name: \"app\", version: \"0.1.0\" }\n"
+
+        // 1. Single CRLF on line 1, LF everywhere else: inserted `@derive(Copy)` ends in LF.
+        let r1 = "$dir/top-crlf"
+        let s1 = "namespace app\r\n\npub fn a() -> i32 { 1 }\npub struct Pt { x: i32, y: i32 }\n"
+        let w1 = "namespace app\r\n\npub fn a() -> i32 { 1 }\n@derive(Copy)\n"
+        w1.push("pub struct Pt { x: i32, y: i32 }\n")
+        b2b_put(r1, "package.blood", pkg)
+        b2b_put(r1, "lib.blood", s1)
+        let inv1 = b2b_inv("$dir/db1", .Lint { targets: ["lib.blood"], fix: .Some(.Commit) })
+        let out1 = b2b_lint(r1, inv1, id)
+        assert out1.code == 0
+        assert b2b_read(r1, "lib.blood") == w1
+
+        // 2. Single CRLF on the target struct itself in a majority-LF file: still inserts LF.
+        let r2 = "$dir/item-crlf"
+        let s2 = "namespace app\n\npub fn a() -> i32 { 1 }\npub struct Pt { x: i32, y: i32 }\r\n"
+        let w2 = "namespace app\n\npub fn a() -> i32 { 1 }\n@derive(Copy)\n"
+        w2.push("pub struct Pt { x: i32, y: i32 }\r\n")
+        b2b_put(r2, "package.blood", pkg)
+        b2b_put(r2, "lib.blood", s2)
+        let inv2 = b2b_inv("$dir/db2", .Lint { targets: ["lib.blood"], fix: .Some(.Commit) })
+        let out2 = b2b_lint(r2, inv2, id)
+        assert out2.code == 0
+        assert b2b_read(r2, "lib.blood") == w2
+
+        // 3. Majority-CRLF file with one LF struct line: inserted `@derive(Copy)` ends in CRLF.
+        let r3 = "$dir/maj-crlf"
+        let s3 = "namespace app\r\n\r\npub fn a() -> i32 { 1 }\r\n"
+        s3.push("pub struct Pt { x: i32, y: i32 }\n")
+        let w3 = "namespace app\r\n\r\npub fn a() -> i32 { 1 }\r\n@derive(Copy)\r\n"
+        w3.push("pub struct Pt { x: i32, y: i32 }\n")
+        b2b_put(r3, "package.blood", pkg)
+        b2b_put(r3, "lib.blood", s3)
+        let inv3 = b2b_inv("$dir/db3", .Lint { targets: ["lib.blood"], fix: .Some(.Commit) })
+        let out3 = b2b_lint(r3, inv3, id)
+        assert out3.code == 0
+        assert b2b_read(r3, "lib.blood") == w3
+    }
+}
+
