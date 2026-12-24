@@ -8,9 +8,54 @@ pub fn json_begin(mut out: std.bytes.Bytes, path: [u8]) {
     std.bytes.Bytes.push_str(mut out, "}}\n")
 }
 
+/// Returns the index in `caps` whose group-0 span equals `sm`, advancing `cap_idx` past earlier
+/// captures, or `caps.len()` when none matches so the caller falls back cleanly.
+priv fn matching_cap_idx(caps: buf<regex.Captures>, sm: Submatch, mut cap_idx: u64) -> u64 {
+    let n = caps.len()
+    while cap_idx < n {
+        let .Some(sp0) = caps.get(cap_idx).get(0) else {
+            cap_idx += 1
+            continue
+        }
+        if sp0.lo == sm.start && sp0.hi == sm.end {
+            let hit = cap_idx
+            cap_idx += 1
+            return hit
+        }
+        if sp0.lo > sm.start || sp0.hi > sm.end { return n }
+        cap_idx += 1
+    }
+    n
+}
+
 priv fn json_line_record_impl(mut out: std.bytes.Bytes, path: [u8], show_line: bool, number: u64, offset: u64, text: [u8], subs: [Submatch], kind: LineKind, replace: Option<str>, e: Engine, whole_text: bool) {
+    let body = if whole_text { text } else { text[0..line_body_len(text)] }
+    let caps = match replace {
+        .Some(tpl) => if subs.len() > 0 {
+            line_captures_for(body, tpl, e)
+        } else {
+            std.buf.new<regex.Captures>()
+        },
+        .None => std.buf.new<regex.Captures>(),
+    }
+    let cap_idx: u64 = 0
+    let pcre_cur = PcreReplayCursor {}
+    json_line_record_with_caps(
+        mut out, path, show_line, number, offset, text, body, subs, kind, replace, e,
+        body, caps, 0, mut cap_idx, mut pcre_cur,
+    )
+}
+
+/// Appends one JSON `match`/`context` record, expanding `-r` templates from caller-supplied
+/// captures over `cap_body` (with `cap_base` offset) so split multiline blocks preserve anchors.
+priv fn json_line_record_with_caps(
+    mut out: std.bytes.Bytes, path: [u8], show_line: bool, number: u64, offset: u64, text: [u8],
+    body: [u8], subs: [Submatch], kind: LineKind, replace: Option<str>, e: Engine,
+    cap_body: [u8], caps: buf<regex.Captures>, cap_base: u64, mut cap_idx: u64,
+    mut pcre_cur: PcreReplayCursor,
+) {
     std.bytes.Bytes.push_str(mut out, "{\"type\":")
-    let tag: str = if kind is LineKind.Match { "\"match\"" } else { "\"context\"" }
+    let tag = if kind is .Match { "\"match\"" } else { "\"context\"" }
     std.bytes.Bytes.push_str(mut out, tag)
     std.bytes.Bytes.push_str(mut out, ",\"data\":{\"path\":")
     json_data(mut out, path)
@@ -21,21 +66,27 @@ priv fn json_line_record_impl(mut out: std.bytes.Bytes, path: [u8], show_line: b
     std.bytes.Bytes.push_str(mut out, ",\"absolute_offset\":")
     push_num(mut out, offset)
     std.bytes.Bytes.push_str(mut out, ",\"submatches\":[")
-    let body: [u8] = if whole_text { text } else { text[0..line_body_len(text)] }
-    let caps: buf<regex.Captures> = match replace {
-        Option.Some(tpl) => if subs.len > 0 { line_captures_for(body, tpl, e) } else { std.buf.new<regex.Captures>() },
-        Option.None => std.buf.new<regex.Captures>(),
-    }
-    let rep: std.bytes.Bytes = std.bytes.Bytes.new()
-    let pcre_cur: PcreReplayCursor = PcreReplayCursor {}
-    for k in 0..subs.len {
-        let sm: Submatch = subs[k]
+    let rep = std.bytes.Bytes.new()
+    for k in 0..subs.len() {
+        let sm = subs[k]
         if k > 0 { std.bytes.Bytes.push_byte(mut out, ',') }
         std.bytes.Bytes.push_str(mut out, "{\"match\":")
         json_data(mut out, text[sm.start..sm.end])
-        if replace is Option.Some(tpl) {
+        if replace is .Some(tpl) {
             rep.clear()
-            push_expanded_match_cur(mut rep, body, sm, k, caps, tpl, e, mut pcre_cur)
+            let sm_blk = Submatch { start: cap_base + sm.start, end: cap_base + sm.end }
+            let idx = matching_cap_idx(caps, sm_blk, mut cap_idx)
+            if idx < caps.len() {
+                push_expanded_match_cur(mut rep, cap_body, sm_blk, idx, caps, tpl, e, mut pcre_cur)
+            } else if (e is .Regex) && cap_body.len() != body.len()
+                && regex.template_needs_captures(tpl) {
+                let fb = line_captures_for(body, tpl, e)
+                let fb_idx: u64 = 0
+                let fi = matching_cap_idx(fb, sm, mut fb_idx)
+                push_expanded_match_cur(mut rep, body, sm, fi, fb, tpl, e, mut pcre_cur)
+            } else {
+                push_expanded_match_cur(mut rep, cap_body, sm_blk, idx, caps, tpl, e, mut pcre_cur)
+            }
             std.bytes.Bytes.push_str(mut out, ",\"replacement\":")
             json_data(mut out, rep.view_of())
         }

@@ -3331,3 +3331,68 @@ test "multiline vimgrep applies --replace across lines and updates columns" {
     )?
     assert o_col.contains("prefix \x1b[0m\x1b[1m\x1b[31mbar-foo\x1b[0m tail\n")
 }
+
+test "multiline json splits adjacent lines unless a submatch crosses them" {
+    let doc = "ab\ncd\n"
+    let (_, j_w) = cli_run_slice(["-U", "--json", r"\W*"], doc, "f", true)?
+    assert std.text.count(j_w, r#""type":"match""#) == 2
+    assert j_w.contains(r#""lines":{"text":"ab\n"},"line_number":1,"absolute_offset":0"#)
+    assert j_w.contains(r#""lines":{"text":"cd\n"},"line_number":2,"absolute_offset":3"#)
+    assert j_w.contains(r#""submatches":[{"match":{"text":""},"start":1,"end":1}"#)
+
+    let (_, j_alt) = cli_run_slice(["-U", "--json", r"\w+\n|x*"], doc, "f", true)?
+    assert std.text.count(j_alt, r#""type":"match""#) == 2
+    assert j_alt.contains(r#""lines":{"text":"ab\n"}"#)
+    assert j_alt.contains(r#""lines":{"text":"cd\n"}"#)
+
+    let (_, j_bnl) = cli_run_slice(["-U", "--json", r"b\n|"], doc, "f", true)?
+    assert std.text.count(j_bnl, r#""type":"match""#) == 2
+    assert j_bnl.contains(r#""lines":{"text":"cd\n"},"line_number":2,"absolute_offset":3"#)
+
+    let (_, j_span) = cli_run_slice(["-U", "--json", r"b\ncd"], doc, "f", true)?
+    assert std.text.count(j_span, r#""type":"match""#) == 1
+    assert j_span.contains(r#""lines":{"text":"ab\ncd\n"}"#)
+
+    let (_, j_chain) = cli_run_slice(["-U", "--json", r"a\nb|\nc"], "a\nb\nc\n", "f", true)?
+    assert std.text.count(j_chain, r#""type":"match""#) == 1
+    assert j_chain.contains(r#""lines":{"text":"a\nb\nc\n"}"#)
+
+    let (_, j_open) = cli_run_slice(["-U", "--json", r"\w*\s*$"], "x\n\ny\n", "f", true)?
+    assert std.text.count(j_open, r#""type":"match""#) == 3
+    let want_open = r#""lines":{"text":"\n"},"line_number":2,"absolute_offset":2,"submatches":[]"#
+    assert j_open.contains(want_open)
+
+    let (_, j_blank) = cli_run_slice(
+        ["-U", "--json", "-r", r"<$0$1>", r"(?m)^\s*$"], "b\n\n\nB", "f", true,
+    )?
+    assert std.text.count(j_blank, r#""type":"match""#) == 2
+    assert j_blank.contains(r#""replacement":{"text":"<\n>"}"#)
+
+    let (_, j_cap) = cli_run_slice(
+        ["-U", "--json", "-r", r"[$0:$1:$2]", r"b\n|(?m)^()|(d)"], doc, "f", true,
+    )?
+    assert std.text.count(j_cap, r#""type":"match""#) == 2
+    assert j_cap.contains(r#""match":{"text":"d"},"replacement":{"text":"[d::d]"}"#)
+
+    let (_, j_bcap) = cli_run_slice(
+        ["-U", "--json", "-r", r"<$0|$1>", r"(?m)^(\s*)$"], "b\n\n\nB", "f", true,
+    )?
+    assert j_bcap.contains(r#""replacement":{"text":"<\n|\n>"}"#)
+
+    let (_, j_a) = cli_run_slice(
+        ["-U", "--json", "-r", r"[$0:$1:$2:$3]", r"b\n|(?m)^()|\A(cd)|(d)"], doc, "f", true,
+    )?
+    assert j_a.contains(r#""match":{"text":"d"},"replacement":{"text":"[d:::d]"}"#)
+
+    let (_, j_z) = cli_run_slice(
+        ["-U", "--json", "-r", r"[$0:$1:$2]", r"(b\n)\z|(b\n)|(?m)^()"], doc, "f", true,
+    )?
+    assert j_z.contains(r#""match":{"text":"b\n"},"replacement":{"text":"[b\n::b\n]"}"#)
+
+    let (_, j_pcre) = cli_run_slice(
+        ["-U", "-P", "--json", "-r", r"[$1]", "([a-z]+)"], "ab cd\nef\n", "f", true,
+    )?
+    assert std.text.count(j_pcre, r#""type":"match""#) == 2
+    assert j_pcre.contains(r#""match":{"text":"cd"},"replacement":{"text":"[cd]"}"#)
+    assert j_pcre.contains(r#""match":{"text":"ef"},"replacement":{"text":"[ef]"}"#)
+}

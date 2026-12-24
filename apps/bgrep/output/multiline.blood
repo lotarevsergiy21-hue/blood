@@ -30,30 +30,6 @@ priv fn clip_subs_to_line(block_subs: [Submatch], rel_lo: u64, rel_hi: u64) -> V
     out
 }
 
-/// Whether any block span intersects the physical line `[rel_lo..rel_hi)`.
-priv fn line_has_span(block_subs: [Submatch], rel_lo: u64, rel_hi: u64) -> bool {
-    for k in 0..block_subs.len {
-        let sm: Submatch = block_subs[k]
-        if sm.end < rel_lo { continue }
-        if sm.start > rel_hi { break }
-        if clip_span(sm, rel_lo, rel_hi, false) is .Some(_) { return true }
-    }
-    false
-}
-
-/// The block spans belonging to the physical line range `[rel_lo..rel_hi)` (terminators included),
-/// re-based to `rel_lo` and clamped to the range so multi-line matches never underflow `u64`.
-priv fn line_spans(block_subs: [Submatch], rel_lo: u64, rel_hi: u64) -> Vec<Submatch> {
-    let out: Vec<Submatch> = Vec.new()
-    for k in 0..block_subs.len {
-        let sm: Submatch = block_subs[k]
-        if sm.end < rel_lo { continue }
-        if sm.start > rel_hi { break }
-        if clip_span(sm, rel_lo, rel_hi, false) is .Some(c) { out.push(c) }
-    }
-    out
-}
-
 priv fn push_group_sep(mut out: std.bytes.Bytes, opts: Options, fmt: Format) {
     push_context_sep(mut out, opts.context_separator, fmt)
 }
@@ -334,41 +310,59 @@ priv fn emit_multi_replace_block(
     rv[rv.len() - 1] != fmt.term
 }
 
-/// Emits the `--json` records of one multiline block: a run of adjacent lines holding spans is one
-/// record, while a line kept matched by an empty match right after `\n` (no span of its own) gets
-/// its own record with `submatches: []`, matching `rg -U --json`.
+/// Emits the `--json` records of one multiline block: one record per physical line, merging
+/// adjacent lines only when a single submatch crosses their boundary (matching `rg 16.0.0`).
 priv fn emit_multi_json_block(
     mut out: std.bytes.Bytes, path: [u8], data: [u8], blk: MultiBlock, opts: Options, e: Engine,
 ) {
-    let chunk: [u8] = data[blk.start..blk.full_end]
-    let jpath: std.bytes.Bytes = json_path(path, opts)
-    let all: [Submatch] = blk.subs.view_of()
-    let no_subs: [Submatch] = []
-    let pos: u64 = 0
-    let ln: u64 = blk.first_line
-    while pos < chunk.len {
-        let nl: u64 = std.bytes.find_byte(chunk, pos, chunk.len, NL)
-        let full_end: u64 = if nl < chunk.len { nl + 1 } else { chunk.len }
-        if !line_has_span(all, pos, full_end) {
-            json_line_record(mut out, jpath.view_of(), opts.line_number, ln, blk.start + pos, chunk[pos..full_end], no_subs, LineKind.Match, opts.replace, e)
-            ln += 1
-            pos = full_end
+    let chunk = data[blk.start..blk.full_end]
+    let jpath = json_path(path, opts)
+    let all = blk.subs.view_of()
+    let caps = match opts.replace {
+        .Some(tpl) => if all.len() > 0 {
+            line_captures_for(chunk, tpl, e)
         } else {
-            let g_end: u64 = full_end
-            let scan: u64 = full_end
-            while scan < chunk.len {
-                let n2: u64 = std.bytes.find_byte(chunk, scan, chunk.len, NL)
-                let f2: u64 = if n2 < chunk.len { n2 + 1 } else { chunk.len }
-                if !line_has_span(all, scan, f2) { break }
-                g_end = f2
-                scan = f2
-            }
-            let gsubs: Vec<Submatch> = line_spans(all, pos, g_end)
-            json_line_record_multi(mut out, jpath.view_of(), opts.line_number, ln, blk.start + pos, chunk[pos..g_end], gsubs.view_of(), LineKind.Match, opts.replace, e)
-            ln += count_lines(chunk[pos..g_end])
-            pos = g_end
+            std.buf.new<regex.Captures>()
+        },
+        .None => std.buf.new<regex.Captures>(),
+    }
+    let cap_idx: u64 = 0
+    let pcre_cur = PcreReplayCursor {}
+    let gsubs: Vec<Submatch> = []
+    let grp_start: u64 = 0
+    let grp_ln = blk.first_line
+    let grp_max_end: u64 = 0
+    let sub_start: u64 = 0
+    let sub_end: u64 = 0
+    let pos: u64 = 0
+    let ln = blk.first_line
+    while pos < chunk.len() {
+        let nl = std.bytes.find_byte(chunk, pos, chunk.len(), NL)
+        let full_end = if nl < chunk.len() { nl + 1 } else { chunk.len() }
+        while sub_end < all.len() && all[sub_end].start < full_end {
+            if all[sub_end].end > grp_max_end { grp_max_end = all[sub_end].end }
+            sub_end += 1
         }
-        if full_end == nl && nl == chunk.len { break }
+        if sub_end == sub_start || grp_max_end <= full_end || full_end == chunk.len() {
+            gsubs.clear()
+            for k in sub_start..sub_end {
+                let sm = all[k]
+                let end = std.num.min(sm.end, full_end)
+                gsubs.push(Submatch { start: sm.start - grp_start, end: end - grp_start })
+            }
+            let slice = chunk[grp_start..full_end]
+            json_line_record_with_caps(
+                mut out, jpath.view_of(), opts.line_number, grp_ln, blk.start + grp_start,
+                slice, slice, gsubs.view_of(), .Match, opts.replace, e,
+                chunk, caps, grp_start, mut cap_idx, mut pcre_cur,
+            )
+            grp_start = full_end
+            grp_ln = ln + 1
+            grp_max_end = full_end
+            sub_start = sub_end
+        }
+        pos = full_end
+        ln += 1
     }
 }
 
