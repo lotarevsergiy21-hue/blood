@@ -302,3 +302,81 @@ priv fn win_rel_bytes_to_str(rel_bytes: [u8]) -> str fails { std.os.Errno } {
         std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL },
     }
 }
+
+/// Decoded outcome of raw `rel_bytes` passed to a Windows handle-relative `*at` call.
+priv enum WinRelPath {
+    /// Strict UTF-8 (no embedded NUL); handled by the existing string-based path logic.
+    Utf8(str),
+    /// Clean handle-relative NT UTF-16 units decoded from canonical WTF-8 with a real final leaf.
+    Wtf8Nt(Vec<u16>),
+}
+
+/// Folds canonical WTF-8 `rel_bytes` into backslash-separated UTF-16 units (no trailing NUL) for
+/// `NtCreateFile(RootDirectory = ...)`. Rejects embedded NULs, `':'`, leading or trailing
+/// separators, `..` segments, a trailing `.` segment, and lengths above 32767 UTF-16 units.
+priv fn win_nt_rel_wtf8(rel_bytes: [u8]) -> WinRelPath fails { std.os.Errno } {
+    let n_bytes = rel_bytes.len()
+    if std.bytes.find_byte(rel_bytes, 0, n_bytes, 0) < n_bytes
+        || std.bytes.find_byte(rel_bytes, 0, n_bytes, ':') < n_bytes
+    {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let units = try {
+        std.utf16.wtf8_to_utf16(rel_bytes)?
+    } catch {
+        std.Malformed => fail std.os.Errno { code: std.os.EINVAL },
+    }
+    let n = units.len()
+    if n == 0 || win_u16_is_sep(units[0]) || win_u16_is_sep(units[n - 1]) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    let out: Vec<u16> = Vec.with_capacity(n)
+    let last_is_leaf = false
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if win_u16_is_sep(units[i]) {
+            continue(i + 1)
+        }
+        let end = for j in i..n {
+            if win_u16_is_sep(units[j]) { break j }
+        } else {
+            n
+        }
+        let seg_len = end - i
+        if seg_len == 1 && units[i] == 46 {
+            last_is_leaf = false
+        } else if seg_len == 2 && units[i] == 46 && units[i + 1] == 46 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        } else {
+            if out.len() > 0 { out.push(92) }
+            for k in i..end { out.push(units[k]) }
+            last_is_leaf = true
+        }
+        continue(end)
+    }
+    // Reject trailing `.` rather than collapsing `x/.` onto `x` and altering dir/symlink semantics.
+    if !last_is_leaf {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if out.len() > 32767 {
+        fail std.os.Errno { code: std.os.ENAMETOOLONG }
+    }
+    .Wtf8Nt(out)
+}
+
+/// Decodes raw `rel_bytes` for a Windows `*at` entry point: strict UTF-8 is accepted for any
+/// `raw_dir`, while canonical WTF-8 (containing unpaired UTF-16 surrogates) is accepted only as a
+/// clean relative path ending in a real leaf anchored at `raw_dir != AT_FDCWD`. Embedded NUL
+/// bytes, trailing separators, trailing `.`, and ill-formed WTF-8 fail `EINVAL`.
+priv fn win_decode_rel_bytes(raw_dir: i32, rel_bytes: [u8]) -> WinRelPath fails { std.os.Errno } {
+    if std.bytes.find_byte(rel_bytes, 0, rel_bytes.len(), 0) < rel_bytes.len() {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if (try std.bytes.to_str(rel_bytes)) is .Ok(rel) {
+        return .Utf8(rel)
+    }
+    if raw_dir == std.os.AT_FDCWD {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    win_nt_rel_wtf8(rel_bytes)?
+}

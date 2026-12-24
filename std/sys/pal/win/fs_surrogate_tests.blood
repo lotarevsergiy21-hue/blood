@@ -1,0 +1,490 @@
+/// Tests for Windows directory entries containing unpaired UTF-16 surrogates:
+/// lossless WTF-8 repacking, handle-relative `*at` decoding, `Fs.list_lossless`, `DirCursor`,
+/// `DirFd.clear_tree`, `DirFd.remove_tree_at_bytes`, `std.os.remove_all`, and `Fs.remove_tree`.
+namespace std
+
+priv fn surrogate_wide_join(dir: str, leaf_units: [u16]) -> Vec<u16> {
+    let base = std.sys.to_win32_wide_path(dir)
+    if base.len() > 0 && base[base.len() - 1] == 0 {
+        base.truncate(base.len() - 1)
+    }
+    if base.len() > 0 && base[base.len() - 1] != 92 {
+        base.push(92)
+    }
+    for u in leaf_units { base.push(u) }
+    base.push(0)
+    base
+}
+
+priv fn surrogate_wide_child(dir: str, sub: [u16], leaf: [u16]) -> Vec<u16> {
+    let base = surrogate_wide_join(dir, sub)
+    if base.len() > 0 && base[base.len() - 1] == 0 {
+        base.truncate(base.len() - 1)
+    }
+    base.push(92)
+    for u in leaf { base.push(u) }
+    base.push(0)
+    base
+}
+
+priv fn surrogate_create_file_wide(wide: Vec<u16>, attrs: u32) -> bool {
+    if std.os.target() is .Windows {
+        let h = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of())),
+                WIN_GENERIC_WRITE,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_CREATE_ALWAYS,
+                attrs,
+                0,
+            )
+        }
+        let _ = wide[wide.len() - 1]
+        if h == std.os.WIN_INVALID_HANDLE { return false }
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        true
+    } else {
+        false
+    }
+}
+
+priv fn surrogate_create_dir_wide(wide: Vec<u16>) -> bool {
+    if std.os.target() is .Windows {
+        let ok = provide { WinFsSys } {
+            WinFsSys.create_directory_w(std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of())), .None)
+        }
+        let _ = wide[wide.len() - 1]
+        ok != 0
+    } else {
+        false
+    }
+}
+
+priv fn surrogate_cleanup_file_wide(wide: Vec<u16>) {
+    if std.os.target() is .Windows {
+        let ptr = std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of()))
+        let h = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                ptr,
+                WIN_FILE_WRITE_ATTRIBUTES,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        }
+        if h != std.os.WIN_INVALID_HANDLE {
+            let basic = std.sys.WinFileBasicInfo {
+                creation_time: 0,
+                last_access_time: 0,
+                last_write_time: 0,
+                change_time: 0,
+                file_attributes: WIN_ATTR_NORMAL,
+                _pad: 0,
+            }
+            let _ = provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(
+                    h,
+                    WIN_FILE_INFO_BASIC,
+                    std.rt.win_opt_ptr(win_basic_info_addr(basic)),
+                    WIN_FBI_SIZE.to_u32(),
+                )
+            }
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        }
+        let _ = provide { WinFsSys } { WinFsSys.delete_file_w(ptr) }
+        let _ = wide[wide.len() - 1]
+    }
+}
+
+priv fn surrogate_set_dir_readonly(wide: Vec<u16>) {
+    if std.os.target() is .Windows {
+        let h = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of())),
+                WIN_FILE_WRITE_ATTRIBUTES,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        }
+        if h != std.os.WIN_INVALID_HANDLE {
+            let basic = std.sys.WinFileBasicInfo {
+                creation_time: 0,
+                last_access_time: 0,
+                last_write_time: 0,
+                change_time: 0,
+                file_attributes: WIN_ATTR_DIRECTORY | WIN_ATTR_READONLY,
+                _pad: 0,
+            }
+            let _ = provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(
+                    h,
+                    WIN_FILE_INFO_BASIC,
+                    std.rt.win_opt_ptr(win_basic_info_addr(basic)),
+                    WIN_FBI_SIZE.to_u32(),
+                )
+            }
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        }
+        let _ = wide[wide.len() - 1]
+    }
+}
+
+priv fn surrogate_cleanup_dir_wide(wide: Vec<u16>) {
+    if std.os.target() is .Windows {
+        let ptr = std.rt.win_opt_ptr(win_fs_u16_ptr(wide.view_of()))
+        let h = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.create_file_w(
+                ptr,
+                WIN_FILE_WRITE_ATTRIBUTES,
+                std.sys.WIN_SHARE_ALL,
+                .None,
+                WIN_OPEN_EXISTING,
+                WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT,
+                0,
+            )
+        }
+        if h != std.os.WIN_INVALID_HANDLE {
+            let basic = std.sys.WinFileBasicInfo {
+                creation_time: 0,
+                last_access_time: 0,
+                last_write_time: 0,
+                change_time: 0,
+                file_attributes: WIN_ATTR_DIRECTORY,
+                _pad: 0,
+            }
+            let _ = provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(
+                    h,
+                    WIN_FILE_INFO_BASIC,
+                    std.rt.win_opt_ptr(win_basic_info_addr(basic)),
+                    WIN_FBI_SIZE.to_u32(),
+                )
+            }
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+        }
+        let _ = provide { WinFsSys } { WinFsSys.remove_directory_w(ptr) }
+        let _ = wide[wide.len() - 1]
+    }
+}
+
+priv fn surrogate_write_fibdi(mut s: [u8], off: u64, next_rel: u32, attrs: u32, units: [u16]) {
+    std.bytes.store_u32_le_slice(mut s, off, next_rel)
+    std.bytes.store_u32_le_slice(mut s, off + 56, attrs)
+    std.bytes.store_u32_le_slice(mut s, off + 60, (units.len() * 2).to_u32())
+    for i in 0..units.len() {
+        s[off + 104 + (i * 2)] = (units[i] & 0xFF).to_u8()
+        s[off + 105 + (i * 2)] = (units[i] >> 8).to_u8()
+    }
+}
+
+priv fn surrogate_has_raw(items: Vec<Vec<u8>>, want: [u8]) -> bool {
+    for item in items {
+        if std.bytes.eq(item.view_of(), want) { return true }
+    }
+    false
+}
+
+priv fn surrogate_decode_errno(raw_dir: i32, rel_bytes: [u8]) -> i32 {
+    try {
+        let _ = win_decode_rel_bytes(raw_dir, rel_bytes)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+priv fn surrogate_unlink_errno(raw_dir: i32, rel_bytes: [u8], flags: i32) -> i32 {
+    try {
+        std.rt.win_unlink_at(raw_dir, rel_bytes, flags)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn surrogate_pack_step_zero_alloc(
+    src: [u8],
+    src_off: u64,
+    filled: u64,
+    mut dst: [u8],
+) -> std.sys.WinDirPackStep {
+    std.sys.win_pack_dir_info_step(src, src_off, filled, mut dst)
+}
+
+test "win_pack_dir_info_step encodes surrogate edge cases as canonical WTF-8 and checks NoSpace" {
+    let raw = std.bytes.Bytes.zeroed(768)
+    let reversed: [u16; 2] = [0xDC00, 0xD800]
+    let hi_then_pair: [u16; 3] = [0xD800, 0xD83D, 0xDE00]
+    let pair_then_lo: [u16; 3] = [0xD83D, 0xDE00, 0xDC00]
+    let hi_then_nul: [u16; 3] = [0xD800, 0x0000, 0xDC00]
+    let empty_nul: [u16; 1] = [0x0000]
+    {
+        let s: [u8] = raw.slice_mut(0, 768)
+        surrogate_write_fibdi(mut s, 0, 128, 0x80, reversed)
+        surrogate_write_fibdi(mut s, 128, 128, 0x80, hi_then_pair)
+        surrogate_write_fibdi(mut s, 256, 128, 0x80, pair_then_lo)
+        surrogate_write_fibdi(mut s, 384, 128, 0x80, hi_then_nul)
+        surrogate_write_fibdi(mut s, 512, 0, 0x80, empty_nul)
+    }
+    let out = std.bytes.Bytes.zeroed(512)
+    let step = {
+        let dst: [u8] = out.slice_mut(0, 512)
+        surrogate_pack_step_zero_alloc(raw.view_of(), 0, 768, mut dst)
+    }
+    assert !step.no_space
+    assert step.next_off == 768
+
+    let layout = std.sys.dirent_layout()
+    let got: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < step.written {
+        let reclen = out.byte(at + layout.rec_at).to_u64()
+            | (out.byte(at + layout.rec_at + 1).to_u64() << 8)
+        let nstart = at + layout.name_at
+        let nend = std.bytes.find_byte(out.view_range(0, at + reclen), nstart, at + reclen, 0)
+        got.push(std.slice.to_vec(out.view_range(nstart, nend)))
+        at += reclen
+    }
+    assert got.len() == 4
+    let want_rev = std.utf16.utf16_to_wtf8(reversed)
+    let want_hp = std.utf16.utf16_to_wtf8(hi_then_pair)
+    let want_pl = std.utf16.utf16_to_wtf8(pair_then_lo)
+    let want_hn: [u8; 3] = [0xED, 0xA0, 0x80]
+    assert std.bytes.eq(got[0].view_of(), want_rev.view_of())
+    assert std.bytes.eq(got[1].view_of(), want_hp.view_of())
+    assert std.bytes.eq(got[2].view_of(), want_pl.view_of())
+    assert std.bytes.eq(got[3].view_of(), want_hn)
+    assert std.utf16.wtf8_to_utf16(got[0].view_of())? == [0xDC00u16, 0xD800u16]
+    assert std.utf16.wtf8_to_utf16(got[1].view_of())? == [0xD800u16, 0xD83Du16, 0xDE00u16]
+    assert std.utf16.wtf8_to_utf16(got[2].view_of())? == [0xD83Du16, 0xDE00u16, 0xDC00u16]
+
+    // Buffer too small for a 3-byte lone surrogate + NUL halts without advancing next_off.
+    let single = std.bytes.Bytes.zeroed(128)
+    let pad_units = ((layout.name_at + 4 + 7) & ~7) - layout.name_at - 1 - 2
+    let snug: Vec<u16> = []
+    for _ in 0..pad_units { snug.push(0x41) }
+    snug.push(0xD800)
+    {
+        let s: [u8] = single.slice_mut(0, 128)
+        surrogate_write_fibdi(mut s, 0, 0, 0x80, snug.view_of())
+    }
+    let small_cap = (layout.name_at + pad_units + 2 + 1) & ~7
+    let small = std.bytes.Bytes.zeroed(small_cap)
+    let s_no = {
+        let dst: [u8] = small.slice_mut(0, small_cap)
+        surrogate_pack_step_zero_alloc(single.view_of(), 0, 128, mut dst)
+    }
+    assert s_no.written == 0
+    assert s_no.no_space
+    assert s_no.next_off == 0
+    let fit_cap = small_cap + 8
+    let fit = std.bytes.Bytes.zeroed(fit_cap)
+    let s_fit = {
+        let dst: [u8] = fit.slice_mut(0, fit_cap)
+        surrogate_pack_step_zero_alloc(single.view_of(), 0, 128, mut dst)
+    }
+    assert s_fit.written == fit_cap
+    assert !s_fit.no_space
+    assert s_fit.next_off == 128
+}
+
+test "win_decode_rel_bytes accepts clean WTF-8 relative paths and rejects unsafe or invalid bytes" {
+    let dir_fd: i32 = -1
+    assert dir_fd != std.os.AT_FDCWD
+
+    let valid: [u8; 7] = [0x61, 0x2F, 0x2E, 0x2F, 0xED, 0xA0, 0x80]
+    match win_decode_rel_bytes(dir_fd, valid)? {
+        .Wtf8Nt(units) => assert units == [0x61u16, 0x5Cu16, 0xD800u16],
+        .Utf8 => assert false,
+    }
+
+    let trailing_name_dot: [u8; 4] = [0xED, 0xA0, 0x80, 0x2E]
+    match win_decode_rel_bytes(dir_fd, trailing_name_dot)? {
+        .Wtf8Nt(units) => assert units == [0xD800u16, 0x2Eu16],
+        .Utf8 => assert false,
+    }
+
+    let trailing_dot: [u8; 5] = [0xED, 0xA0, 0x80, 0x2F, 0x2E]
+    assert surrogate_decode_errno(dir_fd, trailing_dot) == std.os.EINVAL
+    assert surrogate_unlink_errno(dir_fd, trailing_dot, 0) == std.os.EINVAL
+
+    let trailing_dot_slash: [u8; 6] = [0xED, 0xA0, 0x80, 0x2F, 0x2E, 0x2F]
+    assert surrogate_decode_errno(dir_fd, trailing_dot_slash) == std.os.EINVAL
+
+    let trailing_slash: [u8; 4] = [0xED, 0xA0, 0x80, 0x2F]
+    let trailing_bslash: [u8; 4] = [0xED, 0xA0, 0x80, 0x5C]
+    assert surrogate_decode_errno(dir_fd, trailing_slash) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, trailing_bslash) == std.os.EINVAL
+
+    let plain_surr: [u8; 4] = [0xED, 0xA0, 0x80, 0x62]
+    assert surrogate_decode_errno(std.os.AT_FDCWD, plain_surr) == std.os.EINVAL
+
+    let nul_surr: [u8; 4] = [0xED, 0xA0, 0x80, 0x00]
+    assert surrogate_decode_errno(dir_fd, nul_surr) == std.os.EINVAL
+
+    let bad_ff: [u8; 2] = [0x61, 0xFF]
+    let bad_cont: [u8; 2] = [0x61, 0x80]
+    let bad_trunc: [u8; 2] = [0xED, 0xA0]
+    let bad_pair: [u8; 6] = [0xED, 0xA0, 0x80, 0xED, 0xB0, 0x80]
+    let lead_slash: [u8; 4] = [0x2F, 0xED, 0xA0, 0x80]
+    let lead_bslash: [u8; 4] = [0x5C, 0xED, 0xA0, 0x80]
+    let drive_rel: [u8; 5] = [0x43, 0x3A, 0xED, 0xA0, 0x80]
+    let stream_ads: [u8; 5] = [0xED, 0xA0, 0x80, 0x3A, 0x73]
+    let parent_seg: [u8; 6] = [0x2E, 0x2E, 0x2F, 0xED, 0xA0, 0x80]
+    let tail_parent: [u8; 6] = [0xED, 0xA0, 0x80, 0x2F, 0x2E, 0x2E]
+    assert surrogate_decode_errno(dir_fd, bad_ff) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, bad_cont) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, bad_trunc) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, bad_pair) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, lead_slash) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, lead_bslash) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, drive_rel) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, stream_ads) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, parent_seg) == std.os.EINVAL
+    assert surrogate_decode_errno(dir_fd, tail_parent) == std.os.EINVAL
+
+    let max_ok: Vec<u8> = [0xED, 0xA0, 0x80]
+    for _ in 0..32766 { max_ok.push(0x61) }
+    match win_decode_rel_bytes(dir_fd, max_ok.view_of())? {
+        .Wtf8Nt(units) => assert units.len() == 32767,
+        .Utf8 => assert false,
+    }
+    max_ok.push(0x61)
+    assert surrogate_decode_errno(dir_fd, max_ok.view_of()) == std.os.ENAMETOOLONG
+}
+
+test "Windows list_lossless, clear_tree, and remove_tree handle unpaired UTF-16 surrogates" {
+    if !(std.os.target() is .Windows) { return }
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir("/tmp", "win_surrogate_dir")?
+        let file_units: [u16; 4] = [0x62, 0xD800, 0x2E, 0x74]
+        let low_units: [u16; 4] = [0x6C, 0xDC00, 0x2E, 0x74]
+        let sub_units: [u16; 2] = [0x64, 0xD800]
+        let inner_units: [u16; 2] = [0x69, 0xDC00]
+        let ro_units: [u16; 2] = [0x72, 0xD800]
+        let only_units: [u16; 2] = [0x6F, 0xD800]
+        let tree_dir = std.path.join(root, "tree")
+        let only_dir = std.path.join(root, "only")
+        let rm_dir = std.path.join(root, "rm")
+        let file_w = surrogate_wide_join(tree_dir, file_units)
+        let low_w = surrogate_wide_join(tree_dir, low_units)
+        let sub_w = surrogate_wide_join(tree_dir, sub_units)
+        let inner_w = surrogate_wide_child(tree_dir, sub_units, inner_units)
+        let ro_w = surrogate_wide_child(tree_dir, sub_units, ro_units)
+        let only_w = surrogate_wide_join(only_dir, only_units)
+        let rm_sub_w = surrogate_wide_join(rm_dir, sub_units)
+        let rm_inner_w = surrogate_wide_child(rm_dir, sub_units, inner_units)
+        let rm_file_w = surrogate_wide_join(rm_dir, file_units)
+        defer {
+            surrogate_cleanup_file_wide(ro_w)
+            surrogate_cleanup_file_wide(inner_w)
+            surrogate_cleanup_dir_wide(sub_w)
+            surrogate_cleanup_file_wide(file_w)
+            surrogate_cleanup_file_wide(low_w)
+            surrogate_cleanup_file_wide(only_w)
+            surrogate_cleanup_file_wide(rm_inner_w)
+            surrogate_cleanup_dir_wide(rm_sub_w)
+            surrogate_cleanup_file_wide(rm_file_w)
+            let _ = try std.os.remove_all(root)
+        }
+
+        std.sys.Fs.create_dir(tree_dir)?
+        std.sys.Fs.write(std.path.join(tree_dir, "good.txt"), [0x67])?
+        assert surrogate_create_file_wide(file_w, WIN_ATTR_NORMAL)
+        assert surrogate_create_file_wide(low_w, WIN_ATTR_NORMAL)
+        assert surrogate_create_dir_wide(sub_w)
+        assert surrogate_create_file_wide(inner_w, WIN_ATTR_NORMAL)
+        assert surrogate_create_file_wide(ro_w, WIN_ATTR_READONLY)
+        surrogate_set_dir_readonly(sub_w)
+
+        let file_wtf8 = std.utf16.utf16_to_wtf8(file_units)
+        let low_wtf8 = std.utf16.utf16_to_wtf8(low_units)
+        let sub_wtf8 = std.utf16.utf16_to_wtf8(sub_units)
+        let only_wtf8 = std.utf16.utf16_to_wtf8(only_units)
+
+        // Strict UTF-8 listings skip surrogate entries; lossless listing exposes canonical WTF-8.
+        let listed = std.sys.Fs.list(tree_dir)?
+        assert listed.len() == 1
+        assert listed[0].name == "good.txt"
+
+        let lossless = std.sys.Fs.list_lossless(tree_dir)?
+        assert lossless.entries.len() == 1
+        assert lossless.entries[0].name == "good.txt"
+        assert lossless.invalid.len() == 3
+        assert surrogate_has_raw(lossless.invalid, file_wtf8.view_of())
+        assert surrogate_has_raw(lossless.invalid, low_wtf8.view_of())
+        assert surrogate_has_raw(lossless.invalid, sub_wtf8.view_of())
+
+        // DirCursor yields canonical WTF-8 bytes with exact dtypes for surrogate entries.
+        {
+            let cur_dfd = std.os.DirFd.open_dir_nofollow(tree_dir)?
+            defer std.os.DirFd.close_quiet(move cur_dfd)
+            let dbuf = std.bytes.Bytes.new()
+            let cur = std.os.DirCursor.new()
+            let saw_file = false
+            let saw_sub = false
+            while cur.next(cur_dfd, mut dbuf, 4096)? is .Some(ent) {
+                let leaf = dbuf.view_range(ent.name_off, ent.name_off + ent.name_len)
+                if std.bytes.eq(leaf, file_wtf8.view_of()) { saw_file = ent.dtype == 8 }
+                if std.bytes.eq(leaf, sub_wtf8.view_of()) { saw_sub = ent.dtype == 4 }
+            }
+            assert saw_file
+            assert saw_sub
+        }
+
+        // Handle-relative fstatat and clear_tree work on surrogate entries; close dfd before rmdir.
+        {
+            let dfd = std.os.DirFd.open_dir_nofollow(tree_dir)?
+            defer std.os.DirFd.close_quiet(move dfd)
+            assert dfd.list_dir()?.len() == 1
+            let st_file = dfd.fstatat_bytes(file_wtf8.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+            assert mode_kind(std.sys.stat_mode(st_file)) is .File
+            let st_sub = dfd.fstatat_bytes(sub_wtf8.view_of(), std.os.AT_SYMLINK_NOFOLLOW)?
+            assert mode_kind(std.sys.stat_mode(st_sub)) is .Dir
+            dfd.clear_tree()?
+        }
+        let after_clear = std.sys.Fs.list_lossless(tree_dir)?
+        assert after_clear.entries.len() == 0
+        assert after_clear.invalid.len() == 0
+        std.os.rmdir(tree_dir)?
+        assert !std.sys.Fs.exists(tree_dir)?
+
+        // Directory containing only a lone-surrogate entry is reported nonempty and removable.
+        std.sys.Fs.create_dir(only_dir)?
+        assert surrogate_create_file_wide(only_w, WIN_ATTR_NORMAL)
+        let only_lossless = std.sys.Fs.list_lossless(only_dir)?
+        assert only_lossless.entries.len() == 0
+        assert only_lossless.invalid.len() == 1
+        assert std.bytes.eq(only_lossless.invalid[0].view_of(), only_wtf8.view_of())
+        std.os.remove_all(only_dir)?
+        assert !std.sys.Fs.exists(only_dir)?
+
+        // DirFd.remove_tree_at_bytes removes a non-empty surrogate subdirectory by raw leaf.
+        std.sys.Fs.create_dir(rm_dir)?
+        assert surrogate_create_file_wide(rm_file_w, WIN_ATTR_NORMAL)
+        assert surrogate_create_dir_wide(rm_sub_w)
+        assert surrogate_create_file_wide(rm_inner_w, WIN_ATTR_NORMAL)
+        {
+            let rm_dfd = std.os.DirFd.open_dir_nofollow(rm_dir)?
+            defer std.os.DirFd.close_quiet(move rm_dfd)
+            rm_dfd.remove_tree_at_bytes(sub_wtf8.view_of())?
+        }
+        assert std.sys.Fs.list_lossless(rm_dir)?.invalid.len() == 1
+
+        // Fs.remove_tree removes mixed surrogate file and nested surrogate subtree.
+        assert surrogate_create_dir_wide(rm_sub_w)
+        assert surrogate_create_file_wide(rm_inner_w, WIN_ATTR_NORMAL)
+        std.sys.Fs.remove_tree(rm_dir)?
+        assert !std.sys.Fs.exists(rm_dir)?
+
+        std.os.remove_all(root)?
+        assert !std.sys.Fs.exists(root)?
+    }
+}

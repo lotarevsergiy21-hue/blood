@@ -339,59 +339,96 @@ pub fn std.rt.win_unlink(path: str) fails { std.os.Errno } {
 /// final component (roots, `.`, `..`, `sub\.`, `sub\..`), keeps clean relative `NtCreateFile`
 /// opens literal, and enforces the same `EINVAL` guard as `win_unlink` on fallback paths.
 pub fn std.rt.win_unlink_at(raw_dir: i32, rel_bytes: [u8], flags: i32) fails { std.os.Errno } {
-    if rel_bytes.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
-    let rel: str = win_rel_bytes_to_str(rel_bytes)?
-    let remove_dir: bool = (flags & std.os.AT_REMOVEDIR) != 0
+    if rel_bytes.len() == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+    let kind: WinUnlinkKind = if (flags & std.os.AT_REMOVEDIR) != 0 { .DirOnly } else { .Any }
+    let rel = match win_decode_rel_bytes(raw_dir, rel_bytes)? {
+        .Utf8(r) => r,
+        .Wtf8Nt(nt_rel) => {
+            win_unlink_nt_rel(raw_dir, nt_rel, kind)?
+            return
+        },
+    }
     if raw_dir == std.os.AT_FDCWD || win_rel_ignores_base(rel) {
-        return if remove_dir { std.rt.win_rmdir(rel)? } else { std.rt.win_unlink(rel)? }
+        return match kind {
+            .DirOnly => std.rt.win_rmdir(rel)?,
+            .Any => std.rt.win_unlink(rel)?,
+        }
     }
     if std.path.file_name_view_in(.Windows, rel) is .None {
         fail std.os.Errno { code: std.os.EINVAL }
     }
     if std.os.target() is .Windows && std.sys.win_nt_rel_wide(rel) is .Some(nt_rel) {
-        let opts: u32 = NT_OPT_OPEN_REPARSE_POINT | NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT
+        win_unlink_nt_rel(raw_dir, nt_rel, kind)?
+        return
+    }
+    win_require_remove_path(rel)?
+    let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
+    match kind {
+        .DirOnly => win_rmdir_wide_vec(wide)?,
+        .Any => win_unlink_wide_vec(wide)?,
+    }
+}
+
+/// Whether a handle-relative Windows unlink restricts removal to directories (`AT_REMOVEDIR`).
+@derive(Copy)
+priv enum WinUnlinkKind {
+    Any,
+    DirOnly,
+}
+
+/// Opens `nt_rel` strictly relative to `raw_dir` without following reparse points and deletes it.
+priv fn win_unlink_nt_rel(
+    raw_dir: i32,
+    nt_rel: Vec<u16>,
+    kind: WinUnlinkKind,
+) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let remove_dir = kind is .DirOnly
+        let opts: u32 = NT_OPT_OPEN_REPARSE_POINT | NT_OPT_OPEN_FOR_BACKUP_INTENT
+            | NT_OPT_SYNCHRONOUS_IO_NONALERT
         if remove_dir {
             opts = opts | NT_OPT_DIRECTORY_FILE
         }
-        let access: u32 = WIN_DELETE | WIN_FILE_READ_ATTRIBUTES | WIN_FILE_WRITE_ATTRIBUTES | WIN_SYNCHRONIZE
-        let h: u64 = {
-            let pin: WinFdPin = win_fd_pin(raw_dir)?
+        let access: u32 = WIN_DELETE | WIN_FILE_READ_ATTRIBUTES | WIN_FILE_WRITE_ATTRIBUTES
+            | WIN_SYNCHRONIZE
+        let h = {
+            let pin = win_fd_pin(raw_dir)?
             defer win_fd_unpin(move pin)
-            if !(pin.kind is std.os.WinFdKind.Dir) {
+            if !(pin.kind is .Dir) {
                 fail std.os.Errno { code: std.os.ENOTDIR }
             }
             win_nt_open_relative(pin.handle, nt_rel, access, NT_FILE_OPEN, opts)?
         }
         let err_code: i32 = try {
-            let info: std.sys.WinByHandleFileInfo = win_zero_bhfi()
-            let iok: i32 = provide { std.rt.WinKernelSys } {
+            let info = win_zero_bhfi()
+            let iok = provide { std.rt.WinKernelSys } {
                 std.rt.WinKernelSys.get_file_information_by_handle(h, mut info)
             }
             if !remove_dir && iok == 0 {
-                let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+                let gle = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
                 fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
             }
-            let attrs: u32 = if iok != 0 { info.attrs } else { 0u32 }
-            if !remove_dir && (attrs & WIN_ATTR_DIRECTORY) != 0u32 && (attrs & WIN_ATTR_REPARSE_POINT) == 0u32 {
+            let attrs: u32 = if iok != 0 { info.attrs } else { 0 }
+            let is_dir = (attrs & WIN_ATTR_DIRECTORY) != 0
+            let is_reparse = (attrs & WIN_ATTR_REPARSE_POINT) != 0
+            if !remove_dir && is_dir && !is_reparse {
                 fail std.os.Errno { code: std.os.EISDIR }
             }
-            let is_dir_reparse = (attrs & WIN_ATTR_DIRECTORY) != 0 && (attrs & WIN_ATTR_REPARSE_POINT) != 0
-            let scope: ReadonlyStripScope = if remove_dir || is_dir_reparse { .AllowDirectory } else { .NonDirectoryOnly }
-            win_delete_open_handle(h, attrs, if iok != 0 { info.nlink } else { 0 }, scope)?
+            let scope: ReadonlyStripScope = if remove_dir || (is_dir && is_reparse) {
+                .AllowDirectory
+            } else {
+                .NonDirectoryOnly
+            }
+            let nlink: u32 = if iok != 0 { info.nlink } else { 0 }
+            win_delete_open_handle(h, attrs, nlink, scope)?
             0
         } catch {
             std.os.Errno { code } => code,
         }
         let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
         if err_code != 0 { fail std.os.Errno { code: err_code } }
-        return
-    }
-    win_require_remove_path(rel)?
-    let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
-    if remove_dir {
-        win_rmdir_wide_vec(wide)?
     } else {
-        win_unlink_wide_vec(wide)?
+        fail std.os.Errno { code: std.os.ENOSYS }
     }
 }
 

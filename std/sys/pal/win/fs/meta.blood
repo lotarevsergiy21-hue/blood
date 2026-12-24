@@ -439,24 +439,55 @@ priv fn win_stat_path_mode(path: str, mut st: std.sys.CStat, follow_links: bool)
 
 /// Handle-relative `fstatat` on Windows via `NtCreateFile(RootDirectory = pinned_dir_handle)`.
 pub fn std.rt.win_fstatat(raw_dir: i32, rel_bytes: [u8], mut st: std.sys.CStat, flags: i32) fails { std.os.Errno } {
-    if rel_bytes.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
-    let rel: str = win_rel_bytes_to_str(rel_bytes)?
-    let follow: bool = (flags & std.os.AT_SYMLINK_NOFOLLOW) == 0
-    if raw_dir == std.os.AT_FDCWD {
-        return win_stat_path_mode(rel, mut st, follow)?
+    if rel_bytes.len() == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+    let follow: std.sys.WinStatFollow = if (flags & std.os.AT_SYMLINK_NOFOLLOW) == 0 {
+        .Follow
+    } else {
+        .NoFollow
     }
-    if (std.os.target() is .Windows) && std.sys.win_nt_rel_wide(rel) is .Some(nt_rel) {
+    let rel = match win_decode_rel_bytes(raw_dir, rel_bytes)? {
+        .Utf8(r) => r,
+        .Wtf8Nt(nt_rel) => {
+            win_fstat_nt_rel(raw_dir, nt_rel, mut st, follow)?
+            return
+        },
+    }
+    if raw_dir == std.os.AT_FDCWD {
+        return win_stat_path_mode(rel, mut st, follow is .Follow)?
+    }
+    if std.os.target() is .Windows && std.sys.win_nt_rel_wide(rel) is .Some(nt_rel) {
+        win_fstat_nt_rel(raw_dir, nt_rel, mut st, follow)?
+        return
+    }
+    let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
+    win_stat_wide_vec(wide, mut st, follow is .Follow)?
+}
+
+/// Stats `nt_rel` strictly relative to `raw_dir` via `NtCreateFile`.
+priv fn win_fstat_nt_rel(
+    raw_dir: i32,
+    nt_rel: Vec<u16>,
+    mut st: std.sys.CStat,
+    follow: std.sys.WinStatFollow,
+) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
         let opts: u32 = NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT
-        if !follow {
+        if follow is .NoFollow {
             opts = opts | NT_OPT_OPEN_REPARSE_POINT
         }
-        let h: u64 = {
-            let pin: WinFdPin = win_fd_pin(raw_dir)?
+        let h = {
+            let pin = win_fd_pin(raw_dir)?
             defer win_fd_unpin(move pin)
-            if !(pin.kind is std.os.WinFdKind.Dir) {
+            if !(pin.kind is .Dir) {
                 fail std.os.Errno { code: std.os.ENOTDIR }
             }
-            win_nt_open_relative(pin.handle, nt_rel, WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE, NT_FILE_OPEN, opts)?
+            win_nt_open_relative(
+                pin.handle,
+                nt_rel,
+                WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE,
+                NT_FILE_OPEN,
+                opts,
+            )?
         }
         let err_code: i32 = try {
             win_stat_open_handle(h, mut st)?
@@ -466,10 +497,9 @@ pub fn std.rt.win_fstatat(raw_dir: i32, rel_bytes: [u8], mut st: std.sys.CStat, 
         }
         let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
         if err_code != 0 { fail std.os.Errno { code: err_code } }
-        return
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
     }
-    let wide: Vec<u16> = win_resolve_at_wide_path(raw_dir, rel_bytes)?
-    win_stat_wide_vec(wide, mut st, follow)?
 }
 
 /// Fast single-syscall `exists` probe via `GetFileAttributesExW` (handling `APPEXECLINK` safely).
