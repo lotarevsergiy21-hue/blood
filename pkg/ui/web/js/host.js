@@ -63,6 +63,8 @@ const HOST_STYLE_CSS = `@layer blood-ui-host {
   @media (forced-colors: active) {
     :is(#access, #access-overlay) input:focus { outline: 2px solid Highlight; }
   }
+  #surface[tabindex="-1"]:focus { outline: none; }
+  #surface:has(#access.pointer-focus):focus { outline: none; }
   :is(#access, #access-overlay).pointer-focus :is(input, button):focus { outline: none; }
   .blood-ui-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; pointer-events: none; }
 }`
@@ -1145,7 +1147,7 @@ export async function start(opts = {}) {
       if (frame && !tornDown && !access.contains(e.target) && !accessOverlay.contains(e.target)
           && (!frame.focus || (!access.contains(document.activeElement) && !accessOverlay.contains(document.activeElement)))
           && document.activeElement !== surface) {
-        surface.focus?.({ preventScroll: true })
+        surface.focus?.({ preventScroll: true, focusVisible: false })
       }
     })
     listen(surface, 'pointermove', e => {
@@ -1227,7 +1229,13 @@ export async function start(opts = {}) {
         syncKeyMode()
       }
     })
-    listen(window, 'blur', () => { releasePointer(); send(ev.cancel) })
+    listen(window, 'blur', () => {
+      lastInputWasPointer = false
+      access.classList.remove('pointer-focus')
+      accessOverlay.classList.remove('pointer-focus')
+      releasePointer()
+      send(ev.cancel)
+    })
     observer = new ResizeObserver(resize)
     observer.observe(surface)
     listen(window, 'resize', resize)

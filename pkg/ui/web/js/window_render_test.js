@@ -9127,4 +9127,85 @@ function makeMockWindow() {
   }
 }
 
+// 45. Blank-surface pointer focus requests focusVisible: false and layered outline suppression (#2372).
+{
+  const { doc, root, makeEl } = makeMockDom()
+  const head = makeEl('head')
+  const body = makeEl('body')
+  const html = makeEl('html')
+  doc.head = head
+  doc.body = body
+  doc.documentElement = html
+  doc.activeElement = body
+  html.appendChild(head)
+  html.appendChild(body)
+  root.appendChild(html)
+  const surface = makeEl('div', 'surface')
+  surface.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 100 })
+  const back = makeEl('canvas', 'back')
+  const lbl = makeEl('canvas', 'labels')
+  const access = makeEl('div', 'access')
+  surface.appendChild(back)
+  surface.appendChild(lbl)
+  surface.appendChild(access)
+  body.appendChild(surface)
+  const focusOpts = []
+  const rawFocus = surface.focus
+  surface.focus = opts => { focusOpts.push(opts); rawFocus(opts) }
+  const fake = makeFakeWasm()
+  const winObj = makeMockWindow()
+  const orig = {
+    doc: globalThis.document, win: globalThis.window, mm: globalThis.matchMedia,
+    ro: globalThis.ResizeObserver, fetch: globalThis.fetch,
+    gpu: Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu'),
+  }
+  globalThis.document = doc
+  globalThis.window = winObj
+  globalThis.matchMedia = () => ({ matches: true })
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} }
+  globalThis.fetch = async () => ({ ok: true, async arrayBuffer() { return new Uint8Array(0).buffer } })
+  Object.defineProperty(globalThis.navigator, 'gpu', { configurable: true, value: undefined })
+  try {
+    await withMockWasm(fake.exports, async () => {
+      const stop = await start()
+      try {
+        const css = doc.getElementById('blood-ui-host-style')?.textContent ?? ''
+        assert.ok(css.includes('@layer blood-ui-host'))
+        assert.ok(css.includes('#surface[tabindex="-1"]:focus { outline: none; }'))
+        assert.ok(css.includes('#surface:has(#access.pointer-focus):focus { outline: none; }'))
+        for (const [pid, pointerType] of [[1, 'mouse'], [2, 'touch']]) {
+          doc.activeElement = body
+          emitEvent(surface, 'pointerdown', {
+            button: 0, isPrimary: true, pointerId: pid, pointerType,
+            clientX: 40, clientY: 30, target: surface, preventDefault() {},
+          })
+          emitEvent(surface, 'pointerup', {
+            button: 0, isPrimary: true, pointerId: pid, pointerType,
+            clientX: 40, clientY: 30, target: surface, preventDefault() {},
+          })
+          assert.equal(doc.activeElement, surface)
+          assert.equal(access.classList.contains('pointer-focus'), true)
+        }
+        assert.deepEqual(focusOpts, [
+          { preventScroll: true, focusVisible: false },
+          { preventScroll: true, focusVisible: false },
+        ])
+        // Window blur clears pointer-focus so tabbing back from browser chrome to a tabbable surface shows its ring.
+        winObj.emit('blur', {})
+        assert.equal(access.classList.contains('pointer-focus'), false)
+      } finally {
+        stop()
+      }
+    })
+  } finally {
+    if (orig.doc === undefined) delete globalThis.document; else globalThis.document = orig.doc
+    if (orig.win === undefined) delete globalThis.window; else globalThis.window = orig.win
+    if (orig.mm === undefined) delete globalThis.matchMedia; else globalThis.matchMedia = orig.mm
+    if (orig.ro === undefined) delete globalThis.ResizeObserver; else globalThis.ResizeObserver = orig.ro
+    globalThis.fetch = orig.fetch
+    if (orig.gpu) Object.defineProperty(globalThis.navigator, 'gpu', orig.gpu)
+    else delete globalThis.navigator.gpu
+  }
+}
+
 console.log('window_render_test: ok')
