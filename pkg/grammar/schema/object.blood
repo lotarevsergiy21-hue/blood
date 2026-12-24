@@ -78,7 +78,8 @@ priv fn compile_merged_object(
 
     let min_props: u32 = 0u32;
     let max_props: u32 = NO_BOUND;
-    let local_any_order: bool = b.any_order || obj_curs.len > 1u64;
+    let explicit_any_order = b.any_order
+    let local_any_order = explicit_any_order || obj_curs.len() > 1
 
     for ci in 0..obj_curs.len {
         let ocur: std.json.Cursor = obj_curs[ci];
@@ -256,9 +257,10 @@ priv fn compile_merged_object(
                     let .Some(xp) = cursor_as_u32_checked(f.value) else { return .None };
                     if xp < max_props { max_props = xp; };
                 } else if ks == "any_order" || ks == "x-any-order" {
-                    if f.value.kind()? is std.json.Kind.Bool && f.value.as_bool()? {
-                        local_any_order = true;
-                    };
+                    if f.value.kind()? is .Bool && f.value.as_bool()? {
+                        explicit_any_order = true
+                        local_any_order = true
+                    }
                 };
             };
             true
@@ -788,7 +790,8 @@ priv fn compile_merged_object(
 
     if extra_cnt > 0u16 { b.has_forks = true; };
 
-    let is_xgr_ao: bool = b.dialect == DIALECT_XGRAMMAR && local_any_order && extra_cnt == 0u16 && dep_cnt == 0u16;
+    let is_xgr_ao = b.dialect == DIALECT_XGRAMMAR && explicit_any_order
+        && extra_cnt == 0 && dep_cnt == 0
     b.dyn_objs[obj_id.to_u64()] = DynObjTable {
         num_named: np.to_u16(),
         any_order: local_any_order,

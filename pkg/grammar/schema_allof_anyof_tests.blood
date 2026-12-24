@@ -1,0 +1,140 @@
+/// Regression tests for `anyOf` object-sibling merging and untyped `allOf` compilation.
+namespace grammar
+
+priv fn schema_merge_vocab(dialect: u32) -> u64 {
+    let offs: Vec<u32> = [0]
+    let data: Vec<u8> = []
+    for b in b"<eos>" { data.push(b) }
+    offs.push(data.len().to_u32())
+    for bi in 0..256u32 {
+        data.push(bi.to_u8())
+        offs.push(data.len().to_u32())
+    }
+    let stops: [u32; 1] = [0]
+    let no_sp: [u32; 0] = []
+    impl_vocab_new_ex(
+        offs.view_of(), data.view_of(), stops, no_sp, 257, FLAG_ZERO_TAIL_PAD, dialect,
+    )
+}
+
+priv fn schema_merge_cat(parts: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for p in parts { out.push_str(p) }
+    out
+}
+
+priv fn schema_merge_accepts(vh: u64, schema: [u8], dialect: u32, input: [u8]) -> bool {
+    let err: [i32; 1] = [0]
+    let gh = impl_compile_json_schema_ex(
+        vh, schema, FLAG_ANY_WHITESPACE, dialect.to_i32(), mut err,
+    )
+    assert gh != 0
+    assert err[0] == 0
+    defer impl_grammar_free(gh)
+    let mh = impl_matcher_new(gh)
+    assert mh != 0
+    defer impl_matcher_free(mh)
+    impl_matcher_accept_bytes(mh, input) == 1 && impl_matcher_is_complete(mh) == 1
+}
+
+priv fn schema_merge_rejects(vh: u64, schema: [u8], dialect: u32) {
+    let err: [i32; 1] = [0]
+    let gh = impl_compile_json_schema_ex(
+        vh, schema, FLAG_ANY_WHITESPACE, dialect.to_i32(), mut err,
+    )
+    assert gh == 0
+    assert err[0] == ERR_SCHEMA_UNSUPPORTED
+}
+
+test "anyOf with explicit object type preserves outer properties and forbids non-objects" {
+    let s_obj = schema_merge_cat([
+        "{\"type\":\"object\",\"properties\":",
+        "{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"string\"}},",
+        "\"additionalProperties\":false,",
+        "\"anyOf\":[{\"required\":[\"a\"]},{\"required\":[\"b\"]}]}",
+    ])
+    let s_arr_ty = schema_merge_cat([
+        "{\"type\":[\"object\"],\"properties\":{\"a\":{\"type\":\"integer\"}},",
+        "\"additionalProperties\":false,\"anyOf\":[{\"required\":[\"a\"]}]}",
+    ])
+    let s_shared = schema_merge_cat([
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},",
+        "\"required\":[\"id\"],\"anyOf\":[",
+        "{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"a\"}}},",
+        "{\"type\":\"object\",\"properties\":{\"kind\":{\"const\":\"b\"}}}]}",
+    ])
+    for dialect in [DIALECT_XGRAMMAR, DIALECT_LLGUIDANCE, DIALECT_RFC8259] {
+        let vh = schema_merge_vocab(dialect)
+        defer impl_vocab_free(vh)
+        assert schema_merge_accepts(vh, s_obj.view_of(), dialect, b"{\"a\":1}")
+        assert schema_merge_accepts(vh, s_obj.view_of(), dialect, b"{\"b\":\"ok\"}")
+        assert !schema_merge_accepts(vh, s_obj.view_of(), dialect, b"{\"a\":\"NOT_INT\"}")
+        assert !schema_merge_accepts(vh, s_obj.view_of(), dialect, b"{\"a\":1,\"extra\":999}")
+        assert !schema_merge_accepts(vh, s_obj.view_of(), dialect, b"{\"b\":123}")
+        assert !schema_merge_accepts(vh, s_obj.view_of(), dialect, b"{}")
+        assert !schema_merge_accepts(vh, s_obj.view_of(), dialect, b"\"hi\"")
+        assert !schema_merge_accepts(vh, s_obj.view_of(), dialect, b"123")
+        assert !schema_merge_accepts(vh, s_obj.view_of(), dialect, b"null")
+        assert schema_merge_accepts(vh, s_arr_ty.view_of(), dialect, b"{\"a\":7}")
+        assert !schema_merge_accepts(vh, s_arr_ty.view_of(), dialect, b"{\"a\":\"x\"}")
+        assert !schema_merge_accepts(vh, s_arr_ty.view_of(), dialect, b"\"hi\"")
+        assert schema_merge_accepts(vh, s_shared.view_of(), dialect, b"{\"id\":1,\"kind\":\"a\"}")
+        assert !schema_merge_accepts(vh, s_shared.view_of(), dialect, b"{\"kind\":\"a\"}")
+    }
+}
+
+test "anyOf object-sibling skips dead branches and fails closed when all die" {
+    let s_one_live = schema_merge_cat([
+        "{\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":false,",
+        "\"anyOf\":[{\"type\":\"object\",\"required\":[\"a\"]},",
+        "{\"type\":\"object\",\"required\":[\"b\"]}]}",
+    ])
+    let s_all_dead_typed = schema_merge_cat([
+        "{\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":false,",
+        "\"anyOf\":[{\"type\":\"object\",\"required\":[\"b\"]},",
+        "{\"type\":\"object\",\"required\":[\"c\"]}]}",
+    ])
+    let s_all_dead_untyped = schema_merge_cat([
+        "{\"properties\":{\"a\":{\"type\":\"integer\"}},\"additionalProperties\":false,",
+        "\"anyOf\":[{\"required\":[\"b\"]}]}",
+    ])
+    for dialect in [DIALECT_XGRAMMAR, DIALECT_LLGUIDANCE, DIALECT_RFC8259] {
+        let vh = schema_merge_vocab(dialect)
+        defer impl_vocab_free(vh)
+        assert schema_merge_accepts(vh, s_one_live.view_of(), dialect, b"{\"a\":1}")
+        assert !schema_merge_accepts(vh, s_one_live.view_of(), dialect, b"{\"a\":\"NOT_INT\"}")
+        assert !schema_merge_accepts(vh, s_one_live.view_of(), dialect, b"{\"b\":\"ANY\"}")
+        assert !schema_merge_accepts(vh, s_one_live.view_of(), dialect, b"{\"a\":1,\"extra\":999}")
+        schema_merge_rejects(vh, s_all_dead_typed.view_of(), dialect)
+        if dialect == DIALECT_RFC8259 {
+            assert schema_merge_accepts(vh, s_all_dead_untyped.view_of(), dialect, b"\"hi\"")
+            assert !schema_merge_accepts(vh, s_all_dead_untyped.view_of(), dialect, b"{\"b\":1}")
+            assert !schema_merge_accepts(vh, s_all_dead_untyped.view_of(), dialect, b"{}")
+        } else {
+            schema_merge_rejects(vh, s_all_dead_untyped.view_of(), dialect)
+        }
+    }
+}
+
+test "anyOf untyped object-sibling allows non-objects only in RFC 8259" {
+    let s_untyped = schema_merge_cat([
+        "{\"properties\":{\"a\":{\"type\":\"integer\"}},",
+        "\"anyOf\":[{\"required\":[\"a\"]},{\"required\":[\"b\"]}]}",
+    ])
+    for dialect in [DIALECT_XGRAMMAR, DIALECT_LLGUIDANCE] {
+        let vh = schema_merge_vocab(dialect)
+        defer impl_vocab_free(vh)
+        assert !schema_merge_accepts(vh, s_untyped.view_of(), dialect, b"\"hi\"")
+        assert !schema_merge_accepts(vh, s_untyped.view_of(), dialect, b"123")
+        assert !schema_merge_accepts(vh, s_untyped.view_of(), dialect, b"null")
+        assert !schema_merge_accepts(vh, s_untyped.view_of(), dialect, b"true")
+        assert !schema_merge_accepts(vh, s_untyped.view_of(), dialect, b"[]")
+    }
+    let vh_rfc = schema_merge_vocab(DIALECT_RFC8259)
+    defer impl_vocab_free(vh_rfc)
+    assert schema_merge_accepts(vh_rfc, s_untyped.view_of(), DIALECT_RFC8259, b"\"hi\"")
+    assert schema_merge_accepts(vh_rfc, s_untyped.view_of(), DIALECT_RFC8259, b"123")
+    assert schema_merge_accepts(vh_rfc, s_untyped.view_of(), DIALECT_RFC8259, b"null")
+    assert schema_merge_accepts(vh_rfc, s_untyped.view_of(), DIALECT_RFC8259, b"{\"a\":1}")
+    assert !schema_merge_accepts(vh_rfc, s_untyped.view_of(), DIALECT_RFC8259, b"{}")
+}

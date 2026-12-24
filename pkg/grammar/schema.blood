@@ -59,6 +59,29 @@ priv fn compile_schema_node_opts(
     res
 }
 
+/// Forks `primary_pc` with every JSON type outside `exclude_mask` (using an empty cursor).
+priv fn emit_with_other_types(
+    v: VocabIndex,
+    mut b: Builder,
+    root_cur: std.json.Cursor,
+    primary_pc: Option<u32>,
+    exclude_mask: u8,
+    next_pc: u32,
+) -> Option<u32> {
+    if b.err_code != 0 { return .None }
+    let mpcs: Vec<u32> = []
+    if primary_pc is .Some(pc) { mpcs.push(pc) }
+    let empty_obj: [u8] = b"{}"
+    let empty_cur = std.json.Cursor.new(empty_obj)
+    let other_mask = TY_MASK_ALL & (exclude_mask ^ 0xff)
+    if compile_types_from_mask(v, mut b, root_cur, empty_cur, other_mask, next_pc) is .Some(npc) {
+        mpcs.push(npc)
+    } else if b.err_code != 0 {
+        return .None
+    }
+    emit_fork_chain(mut b, mpcs.view_of())
+}
+
 /// Emits a compiled string-DFA `oneOf` result, forking with all non-string JSON types when
 /// exactly one branch is untyped under `DIALECT_RFC8259` (so non-strings match that sole branch).
 priv fn emit_oneof_str_or_non_str(
@@ -69,18 +92,8 @@ priv fn emit_oneof_str_or_non_str(
     add_non_str: bool,
     next_pc: u32,
 ) -> Option<u32> {
-    if !add_non_str { return str_pc_opt };
-    let mpcs: Vec<u32> = [];
-    if str_pc_opt is .Some(spc) { mpcs.push(spc); };
-    let empty_obj: [u8] = b"{}";
-    let empty_cur: std.json.Cursor = std.json.Cursor.new(empty_obj);
-    let non_str_mask: u8 = TY_MASK_ALL & (TY_BIT_STR ^ 0xffu8);
-    if compile_types_from_mask(v, mut b, root_cur, empty_cur, non_str_mask, next_pc) is .Some(npc) {
-        mpcs.push(npc);
-    } else if b.err_code != 0i32 {
-        return .None
-    };
-    emit_fork_chain(mut b, mpcs.view_of())
+    if !add_non_str { return str_pc_opt }
+    emit_with_other_types(v, mut b, root_cur, str_pc_opt, TY_BIT_STR, next_pc)
 }
 
 priv fn compile_schema_node(
@@ -862,46 +875,48 @@ priv fn compile_schema_node_inner(
             // on other JSON types, so the exact language is a fork of (object keywords AND branch)
             // plus the unconstrained non-object types when a branch also matches those. The same
             // object-merge that serves "allOf" intersects each pair exactly.
-            let obj_mergeable: bool = has_obj_kw && !has_arr_kw && !has_str_kw && !has_num_kw
-                && ty_str == "" && ty_list.len() == 0u64 && !has_all_of && !has_one_of
-                && !has_not && !has_ref && !has_const && !has_enum;
+            let explicit_obj_ty = (ty_str == "object" && ty_list.len() == 0)
+                || (ty_str == "" && ty_list.len() == 1 && ty_list[0] == "object")
+            let no_explicit_ty = ty_str == "" && ty_list.len() == 0
+            let obj_mergeable = has_obj_kw && !has_arr_kw && !has_str_kw && !has_num_kw
+                && (no_explicit_ty || explicit_obj_ty) && !has_all_of && !has_one_of
+                && !has_not && !has_ref && !has_const && !has_enum
             if obj_mergeable {
-                let obj_pcs: Vec<u32> = [];
-                let any_vacuous: bool = false;
-                let obj_ok: bool = for bi in 0..n_any {
-                    let .Some(ye) = span_cursor(any_raw, any_s[bi], any_e[bi]) else { mark_err(mut b, ERR_SCHEMA_UNSUPPORTED); return .None };
-                    let bk: u8 = oneof_object_branch_kind(root_cur, ye);
-                    if bk == 1u8 { any_vacuous = true; };
-                    if bk == 0u8 {
+                let obj_pcs: Vec<u32> = []
+                let any_vacuous = false
+                let obj_ok = for bi in 0..n_any {
+                    let .Some(ye) = span_cursor(any_raw, any_s[bi], any_e[bi]) else {
+                        mark_err(mut b, ERR_SCHEMA_UNSUPPORTED)
+                        return .None
+                    }
+                    let bk = oneof_object_branch_kind(root_cur, ye)
+                    if bk == 1 { any_vacuous = true }
+                    if bk == 0 {
                         break false
-                    };
-                    let .Some(target_ye) = try_deref_schema_cursor(root_cur, ye) else { break false };
-                    let pair: [std.json.Cursor; 2] = [cur; 2];
-                    pair[0] = cur;
-                    pair[1] = target_ye;
+                    }
+                    let .Some(target_ye) = try_deref_schema_cursor(root_cur, ye) else {
+                        break false
+                    }
+                    let pair: [std.json.Cursor; 2] = [cur; 2]
+                    pair[0] = cur
+                    pair[1] = target_ye
                     match compile_object_with_deps(v, mut b, root_cur, pair[0..2], next_pc) {
                         .Some(p) => obj_pcs.push(p),
                         .None => {
-                            if b.err_code != 0i32 { return .None };
-                            break false
-                        }
-                    };
-                } else { true };
+                            if b.err_code != 0 { return .None }
+                        },
+                    }
+                } else { true }
                 if obj_ok {
-                    let pcs: Vec<u32> = obj_pcs;
-                    if any_vacuous {
-                        let non_obj_mask: u8 = TY_MASK_ALL & (TY_BIT_OBJ ^ 0xffu8);
-                        if compile_types_from_mask(v, mut b, root_cur, cur, non_obj_mask, next_pc) is .Some(np2) {
-                            pcs.push(np2);
-                        } else if b.err_code != 0i32 {
-                            return .None
-                        };
-                    };
-                    if pcs.len() > 0u64 {
-                        return emit_fork_chain(mut b, pcs.view_of())
-                    };
-                };
-            };
+                    let obj_pc = emit_fork_chain(mut b, obj_pcs.view_of())
+                    if any_vacuous && b.dialect == DIALECT_RFC8259 && !explicit_obj_ty {
+                        return emit_with_other_types(
+                            v, mut b, root_cur, obj_pc, TY_BIT_OBJ, next_pc,
+                        )
+                    }
+                    return obj_pc
+                }
+            }
             let str_pcs: Vec<u32> = [];
             let all_str_branches: bool = mergeable;
             if mergeable {
