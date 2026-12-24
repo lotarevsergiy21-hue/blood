@@ -1,4 +1,4 @@
-import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, STRIDE } from './abi.js'
+import { EV, A11Y_ACT, ROLE, A11Y_FLAG, CTRL_OVERLAY, EDIT_OP, MOD_REPEAT, HOST_KEY, STRIDE } from './abi.js'
 import { bindEditor } from './editor.js'
 import { openWindow } from './window.js'
 import { load, renderer } from './render.js'
@@ -228,8 +228,8 @@ const f32Scratch = new Float32Array(1)
 const u32Scratch = new Uint32Array(f32Scratch.buffer)
 
 // Dual 32-bit FNV-1a snapshot of the rendered frame's geometry, text, and metadata planes,
-// evaluated only around synchronous `EV.scroll` steps when `captureScroll` is false so unconsumed
-// wheel/page-key events fall through to the host page without changing the ABI v2 wire contract.
+// evaluated around synchronous `EV.scroll` (when `captureScroll` is false) and focused-control
+// navigation `EV.key` steps so unconsumed events fall through without changing the ABI v2 contract.
 function frameDigest(frame) {
   let h1 = 0x811c9dc5
   let h2 = 0x01000193
@@ -289,6 +289,9 @@ function frameDigest(frame) {
       mixStr(c.name); mixStr(c.value)
     }
   }
+  const focusId = typeof frame.focus === 'bigint' ? frame.focus : BigInt(Number.isSafeInteger(frame.focus) ? frame.focus : 0)
+  mix(Number(focusId & 0xffffffffn)); mix(Number((focusId >> 32n) & 0xffffffffn))
+  mix(frame.ring ? 1 : 0)
   mix(frame.modal ? 1 : 0)
   const surfs = frame.surfaces
   mix(surfs ? surfs.length : 0)
@@ -304,12 +307,21 @@ function frameDigest(frame) {
   mix(frame.wakeup?.kind === 'now' ? 2 : frame.wakeup?.kind === 'at' ? 1 : 0)
   return `${h1}:${h2}`
 }
-const isNavKey = key => typeof key === 'string' && (
-  key === 'Tab' || key === 'Enter' || key === ' ' ||
-  key.startsWith('Arrow') || key === 'Home' || key === 'End' || key === 'PageUp' || key === 'PageDown'
-)
-const keyCode = key => key === 'Enter' ? 13
-  : key === 'Escape' ? 27
+const NAV_KEY_CODES = Object.freeze({
+  ArrowUp: HOST_KEY.up,
+  ArrowDown: HOST_KEY.down,
+  ArrowLeft: HOST_KEY.left,
+  ArrowRight: HOST_KEY.right,
+  Home: HOST_KEY.home,
+  End: HOST_KEY.end,
+  PageUp: HOST_KEY.pageUp,
+  PageDown: HOST_KEY.pageDown,
+})
+const navKeyCode = key => typeof key === 'string' && Object.prototype.hasOwnProperty.call(NAV_KEY_CODES, key)
+  ? NAV_KEY_CODES[key] : 0
+const isNavKey = key => key === 'Tab' || key === 'Enter' || key === ' ' || navKeyCode(key) !== 0
+const keyCode = key => key === 'Enter' ? HOST_KEY.enter
+  : key === 'Escape' ? HOST_KEY.escape
   : typeof key === 'string' && key.length === 1 ? key.codePointAt(0)
   : 0
 
@@ -318,6 +330,7 @@ const keyCode = key => key === 'Enter' ? 13
 // controls cross in the middle of a spring.
 export function semantics(access, accessOverlay, send, commit, getPointerMode = null, opts = null) {
   const captureScroll = !!opts?.captureScroll
+  const dispatchNavKey = typeof opts?.dispatchNavKey === 'function' ? opts.dispatchNavKey : null
   const containers = accessOverlay ? [access, accessOverlay] : [access]
   const nodes = new Map()
   const pendingMoves = new Map()
@@ -544,10 +557,20 @@ export function semantics(access, accessOverlay, send, commit, getPointerMode = 
       return
     }
     const code = keyCode(e.key)
-    if (code || isNavKey(e.key)) setClass('pointer-focus', false)
+    const navCode = code ? 0 : navKeyCode(e.key)
+    if (code || navCode || isNavKey(e.key)) setClass('pointer-focus', false)
+    if (navCode) {
+      const mods = (e.shiftKey ? 2 : 0) | (e.repeat ? MOD_REPEAT : 0)
+      if (dispatchNavKey) {
+        if (dispatchNavKey(mods, navCode)) e.preventDefault()
+      } else {
+        send(ev.key, mods, navCode)
+      }
+      return
+    }
     if (!code) {
       // Emit zero-key sentinel when switching from pointer to keyboard so Blood clears
-      // pointer modality without preventing native Tab/Shift+Tab or arrow navigation.
+      // pointer modality without preventing native Tab/Shift+Tab navigation.
       if (wasPointer && isNavKey(e.key)) send(ev.key, 0, 0)
       return
     }
@@ -1025,6 +1048,21 @@ export async function start(opts = {}) {
     }
   }
 
+  // Settles pointer modality and any pending tick/timer at `now` before hashing `lastFrame`,
+  // then sends `EV.key` at the same timestamp so only changes caused by the key prevent default.
+  function dispatchNavKey(mods, code) {
+    if (tornDown || ui.dead) return false
+    const hadPointer = lastInputWasPointer
+    const now = performance.now()
+    const needsPrep = hadPointer || !lastFrame || lastFrame.wakeup?.kind !== 'idle'
+    if (needsPrep && !send(hadPointer ? ev.key : 0, 0, 0, 0, now)) return false
+    if (tornDown || ui.dead) return false
+    const before = lastFrame ? frameDigest(lastFrame) : null
+    const after = send(ev.key, mods, code, 0, now)
+    if (!after) return false
+    return before !== null && frameDigest(after) !== before
+  }
+
   // Reuses the same timestamp for the preceding `EV.move` and `EV.scroll` so `route_event_tick`
   // never injects a `Tick` between them; an unconsumed scroll leaves `FrameBuffers` untouched.
   function dispatchScroll(movePt, sx, sy) {
@@ -1107,7 +1145,7 @@ export async function start(opts = {}) {
         failRuntime(err)
         return false
       }
-    }, () => lastInputWasPointer, { captureScroll })
+    }, () => lastInputWasPointer, { captureScroll, dispatchNavKey })
     setText('status', `Blood / Wasm / ${kind}`)
     setText('renderer', kind === 'WebGPU' ? 'WebGPU uses the shared WGSL shader' : 'Canvas 2D draws the shapes here')
     const onPointerUp = e => {

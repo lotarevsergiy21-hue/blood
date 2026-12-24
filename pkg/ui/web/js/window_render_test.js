@@ -6,7 +6,7 @@ import {
   ABI_VERSION, FLAG_RING, FLAG_ANIMATING, FLAG_HAS_DEADLINE, FLAG_QUIT, FLAG_HAS_FOCUS_VALUE, FLAG_MODAL, SURFACE_VISIBLE, SURFACE_OVERLAY,
   CTRL_OVERLAY, ROLE, EV, A11Y, A11Y_FLAG, A11Y_ACT, SURFACE, HEADER, STRIDE, QUAD, QUAD_KIND, QUAD_OVERLAY,
   QUAD_CLIP_INDEX, QUAD_FIELD_MARK, QUAD_OVERLAY_BAND_SHIFT, STROKE, STROKE_KIND, CAP_ROUND, CAP_DASH,
-  RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP,
+  RUN, RUN_BANDED, RUN_CLIP_INDEX, RUN_OVERLAY, NO_CLIP, CLIP, EDIT_OP, MOD_REPEAT, HOST_KEY,
 } from './abi.js'
 import { openWindow } from './window.js'
 import { decodeHalf, drawQuads2d, hasOverlayQuads, isSuppressedQuad, labels, readRuns, partitionQuads, renderer } from './render.js'
@@ -9276,6 +9276,202 @@ function makeMockWindow() {
   } finally {
     if (origDoc === undefined) delete globalThis.document
     else globalThis.document = origDoc
+  }
+}
+
+// 47. Arrow, PageUp/PageDown, Home, and End forward to focused controls and preventDefault only when consumed (#2888, #2889).
+{
+  const mkBubbleKey = (target, extra = {}) => ({
+    key: 'ArrowRight', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false,
+    isComposing: false, repeat: false, defaultPrevented: false, target,
+    preventDefault() { this.defaultPrevented = true }, ...extra,
+  })
+  const { doc, root, makeEl } = makeMockDom()
+  const html = makeEl('html')
+  const body = makeEl('body')
+  const surface = makeEl('div', 'surface')
+  surface.clientWidth = 200
+  surface.clientHeight = 100
+  surface.dataset.captureScroll = 'true'
+  surface.getBoundingClientRect = () => ({ left: 0, top: 0, width: 200, height: 100 })
+  const back = makeEl('canvas', 'back')
+  const lbl = makeEl('canvas', 'labels')
+  const access = makeEl('div', 'access')
+  surface.appendChild(back)
+  surface.appendChild(lbl)
+  surface.appendChild(access)
+  body.appendChild(surface)
+  html.appendChild(body)
+  root.appendChild(html)
+  doc.documentElement = html
+  doc.body = body
+  doc.activeElement = body
+
+  let level = 50
+  let scrollY = 0
+  let lastWasPointer = false
+  let nowMs = 1000
+  const fake = makeFakeWasm()
+  const origStep = fake.exports.step_surface
+  fake.headerState.focus = 0n
+  fake.headerState.flags = 0
+  fake.exports.step_surface = (h, nowNs, kind, mods, a, b, headerPtr) => {
+    if (kind === EV.down) lastWasPointer = true
+    else if (kind === EV.key) lastWasPointer = false
+    if (kind === EV.key && a === 47) fake.headerState.focus = 1n
+    else if (kind === EV.key && fake.headerState.focus === 2n) {
+      if (a === HOST_KEY.right || a === HOST_KEY.up) level = Math.min(100, level + 1)
+      else if (a === HOST_KEY.left || a === HOST_KEY.down) level = Math.max(0, level - 1)
+      else if (a === HOST_KEY.pageUp) level = Math.min(100, level + 10)
+      else if (a === HOST_KEY.pageDown) level = Math.max(0, level - 10)
+      else if (a === HOST_KEY.home) level = 0
+      else if (a === HOST_KEY.end) level = 100
+    } else if (kind === EV.a11yAction && mods === A11Y_ACT.focus) {
+      fake.headerState.focus = BigInt(a >>> 0) | (BigInt(b >>> 0) << 32n)
+    } else if (kind === EV.scroll && b !== 0) {
+      scrollY -= b / 16
+    }
+    fake.headerState.flags = (fake.headerState.focus !== 0n && !lastWasPointer) ? FLAG_RING : 0
+    const r = origStep(h, nowNs, kind, mods, a, b, headerPtr)
+    const dv = new DataView(fake.memory.buffer, headerPtr, 128)
+    dv.setUint32(HEADER.controls, 3, true)
+    dv.setUint32(HEADER.quads, 1, true)
+    return r
+  }
+  fake.exports.read_surface_quads = (_h, ptr) => {
+    const dv = new DataView(fake.memory.buffer, ptr, STRIDE.quad)
+    dv.setFloat32(QUAD.rect, level, true)
+    dv.setFloat32(QUAD.rect + 4, scrollY, true)
+    dv.setFloat32(QUAD.rect + 8, 10, true)
+    dv.setFloat32(QUAD.rect + 12, 10, true)
+    return 1
+  }
+  fake.exports.read_surface_controls = (_h, ptr) => {
+    const defs = [
+      [1n, ROLE.textField, 0],
+      [2n, ROLE.button, 0],
+      [3n, ROLE.button, 0],
+    ]
+    for (let i = 0; i < defs.length; i++) {
+      const dv = new DataView(fake.memory.buffer, ptr + i * STRIDE.control, STRIDE.control)
+      dv.setBigUint64(A11Y.id, defs[i][0], true)
+      dv.setUint8(A11Y.role, defs[i][1])
+      dv.setUint8(A11Y.flags, defs[i][2])
+    }
+    return defs.length
+  }
+  const winObj = makeMockWindow()
+  const orig = {
+    doc: globalThis.document, win: globalThis.window, mm: globalThis.matchMedia,
+    ro: globalThis.ResizeObserver, fetch: globalThis.fetch, perfNow: performance.now,
+    gpu: Object.getOwnPropertyDescriptor(globalThis.navigator ?? {}, 'gpu'),
+  }
+  globalThis.document = doc
+  globalThis.window = winObj
+  globalThis.matchMedia = () => ({ matches: true })
+  globalThis.ResizeObserver = class { observe() {} disconnect() {} }
+  globalThis.fetch = async () => ({ ok: true, async arrayBuffer() { return new Uint8Array(0).buffer } })
+  performance.now = () => (nowMs += 10)
+  Object.defineProperty(globalThis.navigator, 'gpu', { configurable: true, value: undefined })
+  try {
+    await withMockWasm(fake.exports, async () => {
+      const stop = await start()
+      try {
+        const [searchInp, sliderBtn, plainBtn] = access.children
+        const pressOn = (target, extra) => {
+          const ev = mkBubbleKey(target, extra)
+          if (access.contains(target)) access.onkeydown(ev)
+          winObj.emit('keydown', ev)
+          return ev
+        }
+
+        // Combined #2889 + #2888: '/' from body focuses <input>; ArrowLeft stays native inside <input>.
+        assert.equal(doc.activeElement, body)
+        const slash = pressOn(body, { key: '/' })
+        assert.equal(slash.defaultPrevented, true)
+        assert.equal(doc.activeElement, searchInp)
+        fake.calls.steps.length = 0
+        const inpLeft = pressOn(searchInp, { key: 'ArrowLeft' })
+        assert.equal(inpLeft.defaultPrevented, false)
+        assert.equal(fake.calls.steps.length, 0)
+        assert.equal(level, 50)
+
+        // Focus slider and exercise all 8 navigation keys + repeat + PageDown without scrolling.
+        sliderBtn.focus()
+        fake.calls.steps.length = 0
+        const seq = [
+          [{ key: 'ArrowRight' }, 51],
+          [{ key: 'ArrowRight', repeat: true }, 52],
+          [{ key: 'ArrowUp' }, 53],
+          [{ key: 'ArrowLeft' }, 52],
+          [{ key: 'ArrowDown' }, 51],
+          [{ key: 'PageUp' }, 61],
+          [{ key: 'PageDown' }, 51],
+          [{ key: 'End' }, 100],
+          [{ key: 'Home' }, 0],
+        ]
+        for (const [extra, want] of seq) {
+          const ev = pressOn(sliderBtn, extra)
+          assert.equal(ev.defaultPrevented, true, `expected preventDefault for ${extra.key}`)
+          assert.equal(level, want, `expected level ${want} after ${extra.key}`)
+        }
+        assert.equal(scrollY, 0)
+        assert.equal(fake.calls.steps[1].mods, MOD_REPEAT)
+        assert.equal(fake.calls.steps[1].a, HOST_KEY.right)
+
+        // Plain button ignores navigation keys: ArrowDown falls through even right after pointer focus
+        // (zero-key sentinel settles the focus ring at the same timestamp before diffing).
+        emitEvent(surface, 'pointerdown', {
+          button: 0, isPrimary: true, pointerId: 1, clientX: 5, clientY: 5, target: plainBtn, preventDefault() {},
+        })
+        plainBtn.focus()
+        fake.calls.steps.length = 0
+        const plainDown = pressOn(plainBtn, { key: 'ArrowDown' })
+        assert.equal(plainDown.defaultPrevented, false)
+        assert.deepEqual(fake.calls.steps.map(s => [s.kind, s.a]), [[EV.key, 0], [EV.key, HOST_KEY.down]])
+        assert.equal(fake.calls.steps[0].nowNs, fake.calls.steps[1].nowNs)
+
+        // Plain button ignoring PageDown falls through to window's dispatchScroll handler.
+        fake.calls.steps.length = 0
+        const plainPg = pressOn(plainBtn, { key: 'PageDown' })
+        assert.equal(plainPg.defaultPrevented, true)
+        assert.ok(scrollY > 0)
+
+        // Modifier-held, composing, defaultPrevented nav keys and Object.prototype names are ignored.
+        fake.calls.steps.length = 0
+        for (const extra of [
+          { key: 'ArrowLeft', metaKey: true },
+          { key: 'ArrowLeft', altKey: true },
+          { key: 'ArrowRight', ctrlKey: true },
+          { key: 'Home', isComposing: true },
+          { key: 'toString' },
+        ]) {
+          assert.equal(pressOn(sliderBtn, extra).defaultPrevented, false)
+        }
+        assert.equal(pressOn(sliderBtn, { key: 'End', defaultPrevented: true }).defaultPrevented, true)
+        assert.equal(fake.calls.steps.length, 0)
+
+        // Standalone semantics() without dispatchNavKey forwards EV.key with Shift/MOD_REPEAT without preventing.
+        const standaloneSent = []
+        const standaloneSync = semantics(access, null, (...a) => standaloneSent.push(a), () => {})
+        const sk = mkBubbleKey(sliderBtn, { key: 'Home', shiftKey: true, repeat: true })
+        access.onkeydown(sk)
+        assert.equal(sk.defaultPrevented, false)
+        assert.deepEqual(standaloneSent, [[EV.key, 2 | MOD_REPEAT, HOST_KEY.home]])
+        standaloneSync.destroy()
+      } finally {
+        stop()
+      }
+    })
+  } finally {
+    if (orig.doc === undefined) delete globalThis.document; else globalThis.document = orig.doc
+    if (orig.win === undefined) delete globalThis.window; else globalThis.window = orig.win
+    if (orig.mm === undefined) delete globalThis.matchMedia; else globalThis.matchMedia = orig.mm
+    if (orig.ro === undefined) delete globalThis.ResizeObserver; else globalThis.ResizeObserver = orig.ro
+    globalThis.fetch = orig.fetch
+    performance.now = orig.perfNow
+    if (orig.gpu) Object.defineProperty(globalThis.navigator, 'gpu', orig.gpu)
+    else delete globalThis.navigator.gpu
   }
 }
 
