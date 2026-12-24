@@ -138,3 +138,109 @@ test "anyOf untyped object-sibling allows non-objects only in RFC 8259" {
     assert schema_merge_accepts(vh_rfc, s_untyped.view_of(), DIALECT_RFC8259, b"{\"a\":1}")
     assert !schema_merge_accepts(vh_rfc, s_untyped.view_of(), DIALECT_RFC8259, b"{}")
 }
+
+test "untyped allOf numeric bounds accept decimals and keep fractional bounds" {
+    let s_int_range = b"{\"allOf\":[{\"minimum\":0},{\"maximum\":10}]}"
+    let s_half = b"{\"allOf\":[{\"minimum\":0.5},{\"maximum\":1.5}]}"
+    let s_narrow = b"{\"allOf\":[{\"minimum\":0.2},{\"maximum\":0.8}]}"
+    let s_excl = schema_merge_cat([
+        "{\"allOf\":[{\"minimum\":0},{\"exclusiveMinimum\":0},",
+        "{\"maximum\":1},{\"exclusiveMaximum\":1}]}",
+    ])
+    let s_mult = schema_merge_cat([
+        "{\"allOf\":[{\"multipleOf\":0.5},{\"minimum\":0},{\"maximum\":1.5}]}",
+    ])
+    let s_mult_lcm = b"{\"allOf\":[{\"multipleOf\":2},{\"multipleOf\":3}]}"
+    let s_mult_bad = b"{\"allOf\":[{\"multipleOf\":0.2},{\"multipleOf\":0.3}]}"
+    let s_int_frac_m = b"{\"allOf\":[{\"type\":\"integer\"},{\"multipleOf\":0.5}]}"
+    let s_typed_int = schema_merge_cat([
+        "{\"allOf\":[{\"type\":\"integer\"},{\"minimum\":0.5},{\"maximum\":1.5}]}",
+    ])
+    let s_typed_empty = schema_merge_cat([
+        "{\"allOf\":[{\"type\":\"integer\"},{\"minimum\":0.2},{\"maximum\":0.8}]}",
+    ])
+    for dialect in [DIALECT_LLGUIDANCE, DIALECT_RFC8259] {
+        let vh = schema_merge_vocab(dialect)
+        defer impl_vocab_free(vh)
+        assert schema_merge_accepts(vh, s_int_range, dialect, b"5.5")
+        assert schema_merge_accepts(vh, s_int_range, dialect, b"0")
+        assert schema_merge_accepts(vh, s_int_range, dialect, b"10")
+        assert !schema_merge_accepts(vh, s_int_range, dialect, b"-0.1")
+        assert !schema_merge_accepts(vh, s_int_range, dialect, b"10.1")
+        assert schema_merge_accepts(vh, s_half, dialect, b"0.5")
+        assert schema_merge_accepts(vh, s_half, dialect, b"1.2")
+        assert schema_merge_accepts(vh, s_half, dialect, b"1.5")
+        assert !schema_merge_accepts(vh, s_half, dialect, b"0.4")
+        assert !schema_merge_accepts(vh, s_half, dialect, b"1.6")
+        assert schema_merge_accepts(vh, s_narrow, dialect, b"0.2")
+        assert schema_merge_accepts(vh, s_narrow, dialect, b"0.5")
+        assert schema_merge_accepts(vh, s_narrow, dialect, b"0.8")
+        assert !schema_merge_accepts(vh, s_narrow, dialect, b"0")
+        assert !schema_merge_accepts(vh, s_narrow, dialect, b"1")
+        assert schema_merge_accepts(vh, s_excl.view_of(), dialect, b"0.5")
+        assert !schema_merge_accepts(vh, s_excl.view_of(), dialect, b"0")
+        assert !schema_merge_accepts(vh, s_excl.view_of(), dialect, b"1")
+        assert schema_merge_accepts(vh, s_mult.view_of(), dialect, b"0.5")
+        assert schema_merge_accepts(vh, s_mult.view_of(), dialect, b"1.5")
+        assert !schema_merge_accepts(vh, s_mult.view_of(), dialect, b"0.75")
+        assert schema_merge_accepts(vh, s_typed_int.view_of(), dialect, b"1")
+        assert !schema_merge_accepts(vh, s_typed_int.view_of(), dialect, b"0.5")
+        assert !schema_merge_accepts(vh, s_typed_int.view_of(), dialect, b"1.2")
+        assert schema_merge_accepts(vh, s_mult_lcm, dialect, b"6")
+        assert !schema_merge_accepts(vh, s_mult_lcm, dialect, b"4")
+        schema_merge_rejects(vh, s_mult_bad, dialect)
+        schema_merge_rejects(vh, s_int_frac_m, dialect)
+        schema_merge_rejects(vh, s_typed_empty.view_of(), dialect)
+    }
+}
+
+test "untyped allOf allows non-matching JSON types only in RFC 8259" {
+    let s_num = b"{\"allOf\":[{\"minimum\":0},{\"maximum\":10}]}"
+    let s_num_unsat = b"{\"allOf\":[{\"minimum\":10},{\"maximum\":5}]}"
+    let s_mult_empty = b"{\"allOf\":[{\"minimum\":1,\"maximum\":3},{\"multipleOf\":5}]}"
+    let s_arr = b"{\"allOf\":[{\"minItems\":1},{\"maxItems\":3}]}"
+    let s_arr_unsat = b"{\"allOf\":[{\"minItems\":3},{\"maxItems\":1}]}"
+    let s_items_false = b"{\"allOf\":[{\"items\":false},{\"minItems\":1}]}"
+    let s_items_unsat = schema_merge_cat([
+        "{\"allOf\":[{\"items\":{\"type\":\"string\"}},",
+        "{\"items\":{\"type\":\"integer\"}}]}",
+    ])
+    let s_obj = b"{\"allOf\":[{\"required\":[\"a\"]},{\"required\":[\"b\"]}]}"
+    let s_obj_unsat = b"{\"allOf\":[{\"required\":[\"a\"]},{\"additionalProperties\":false}]}"
+    let vh_rfc = schema_merge_vocab(DIALECT_RFC8259)
+    defer impl_vocab_free(vh_rfc)
+    assert schema_merge_accepts(vh_rfc, s_num, DIALECT_RFC8259, b"\"hi\"")
+    assert schema_merge_accepts(vh_rfc, s_num, DIALECT_RFC8259, b"true")
+    assert schema_merge_accepts(vh_rfc, s_num, DIALECT_RFC8259, b"null")
+    assert schema_merge_accepts(vh_rfc, s_num_unsat, DIALECT_RFC8259, b"\"hi\"")
+    assert !schema_merge_accepts(vh_rfc, s_num_unsat, DIALECT_RFC8259, b"7")
+    assert schema_merge_accepts(vh_rfc, s_mult_empty, DIALECT_RFC8259, b"\"hi\"")
+    assert !schema_merge_accepts(vh_rfc, s_mult_empty, DIALECT_RFC8259, b"2")
+    assert schema_merge_accepts(vh_rfc, s_arr, DIALECT_RFC8259, b"\"hi\"")
+    assert schema_merge_accepts(vh_rfc, s_arr, DIALECT_RFC8259, b"42")
+    assert schema_merge_accepts(vh_rfc, s_arr, DIALECT_RFC8259, b"null")
+    assert schema_merge_accepts(vh_rfc, s_arr, DIALECT_RFC8259, b"[1,2]")
+    assert !schema_merge_accepts(vh_rfc, s_arr, DIALECT_RFC8259, b"[]")
+    assert schema_merge_accepts(vh_rfc, s_arr_unsat, DIALECT_RFC8259, b"\"hi\"")
+    assert !schema_merge_accepts(vh_rfc, s_arr_unsat, DIALECT_RFC8259, b"[1,2]")
+    assert schema_merge_accepts(vh_rfc, s_items_false, DIALECT_RFC8259, b"\"hi\"")
+    assert !schema_merge_accepts(vh_rfc, s_items_false, DIALECT_RFC8259, b"[1]")
+    assert schema_merge_accepts(vh_rfc, s_items_unsat.view_of(), DIALECT_RFC8259, b"\"hi\"")
+    assert schema_merge_accepts(vh_rfc, s_items_unsat.view_of(), DIALECT_RFC8259, b"[]")
+    assert !schema_merge_accepts(vh_rfc, s_items_unsat.view_of(), DIALECT_RFC8259, b"[1]")
+    assert schema_merge_accepts(vh_rfc, s_obj, DIALECT_RFC8259, b"\"hi\"")
+    assert schema_merge_accepts(vh_rfc, s_obj, DIALECT_RFC8259, b"42")
+    assert schema_merge_accepts(vh_rfc, s_obj, DIALECT_RFC8259, b"null")
+    assert schema_merge_accepts(vh_rfc, s_obj, DIALECT_RFC8259, b"{\"a\":1,\"b\":2}")
+    assert !schema_merge_accepts(vh_rfc, s_obj, DIALECT_RFC8259, b"{\"a\":1}")
+    assert schema_merge_accepts(vh_rfc, s_obj_unsat, DIALECT_RFC8259, b"42")
+    assert !schema_merge_accepts(vh_rfc, s_obj_unsat, DIALECT_RFC8259, b"{\"a\":1}")
+    let vh_llg = schema_merge_vocab(DIALECT_LLGUIDANCE)
+    defer impl_vocab_free(vh_llg)
+    assert !schema_merge_accepts(vh_llg, s_num, DIALECT_LLGUIDANCE, b"\"hi\"")
+    assert !schema_merge_accepts(vh_llg, s_arr, DIALECT_LLGUIDANCE, b"\"hi\"")
+    assert !schema_merge_accepts(vh_llg, s_obj, DIALECT_LLGUIDANCE, b"\"hi\"")
+    schema_merge_rejects(vh_llg, s_num_unsat, DIALECT_LLGUIDANCE)
+    schema_merge_rejects(vh_llg, s_arr_unsat, DIALECT_LLGUIDANCE)
+    schema_merge_rejects(vh_llg, s_obj_unsat, DIALECT_LLGUIDANCE)
+}
