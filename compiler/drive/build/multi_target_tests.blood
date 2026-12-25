@@ -733,3 +733,162 @@ test "pruning a cross target's presentation pages preserves its cursor and lets 
         assert bp_wasm_magic(std.sys.Fs.read("${lab.dir}/out/p2.wasm")?.view_of())
     }
 }
+
+/// Probe whether `path` can be exclusively locked without blocking right now, asserting that
+/// opening succeeds and contention reports `EAGAIN`.
+priv fn build_lane_can_lock(
+    path: str,
+) -> bool needs { std.os.Libc, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    defer std.os.close_quiet(move fd)
+    match (try std.os.flock(fd, .ExclusiveNonBlocking)) {
+        .Ok(_) => true
+        .Err(std.os.Errno { code }) => {
+            assert code == std.os.EAGAIN
+            false
+        }
+    }
+}
+
+/// Assert that `qv2_lock_build_lane` refuses `leaf` with a message containing `want`.
+priv fn build_lane_assert_refused(
+    db: str,
+    target_digest: Option<str>,
+    target_root: str,
+    leaf: str,
+    want: str,
+) needs { std.os.Libc, std.test.Asserts } {
+    match move (try qv2_lock_build_lane(db, target_digest, target_root, leaf)) {
+        .Ok(fd) => { std.os.close_quiet(move fd); assert false }
+        .Err(HostRefusal { text, .. }) => assert text.contains(want)
+    }
+}
+
+test "build cursor lock isolates per-target lanes and refuses unsafe lock files" {
+    if std.os.target() is .Wasm { return }
+    let is_posix = !(std.os.target() is .Windows)
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = std.os.temp_dir(sse_tmp(), "blood-build-lane-lock")?
+        defer { std.os.remove_all(root) ?? () }
+        let db = "$root/db"
+        let cache = k2_cache_dir(db)
+        let .Some(wasm_hex) = qv2_target_cache_leaf(MTB_WASM) else { assert false; return }
+        let wasm_root = qv2_target_cache_root(cache, MTB_WASM)
+        let host_build = "$cache/build.lock"
+        let host_image = "$cache/image.lock"
+        let wasm_build = "$wasm_root/build.lock"
+
+        // Acquiring host `build.lock` creates `0o600` without creating `build/`, blocks the
+        // same lane, and leaves sibling lanes (`image.lock`) and cross targets unlocked.
+        let held = qv2_lock_build_lane(db, .None, cache, "build.lock")?
+        {
+            defer std.os.close_quiet(move held)
+            if is_posix { assert mtb_mode(host_build) == 0o600 }
+            assert !(std.sys.Fs.exists("$cache/build") ?? true)
+            assert !build_lane_can_lock(host_build)?
+
+            let img = qv2_lock_build_lane(db, .None, cache, "image.lock")?
+            defer std.os.close_quiet(move img)
+            if is_posix { assert mtb_mode(host_image) == 0o600 }
+            assert !build_lane_can_lock(host_image)?
+
+            let cross = qv2_lock_build_lane(db, .Some(wasm_hex), wasm_root, "build.lock")?
+            defer std.os.close_quiet(move cross)
+            if is_posix { assert mtb_mode(wasm_build) == 0o600 }
+            assert !(std.sys.Fs.exists("$wasm_root/build") ?? true)
+            assert !build_lane_can_lock(wasm_build)?
+        }
+        assert build_lane_can_lock(host_build)?
+        assert build_lane_can_lock(host_image)?
+        assert build_lane_can_lock(wasm_build)?
+        if !is_posix { return }
+
+        // Unsafe lock paths (dangling/live symlink, directory, writable, hard link) are refused.
+        std.sys.Fs.remove(host_build)?
+        std.os.symlink("$root/missing", host_build)?
+        build_lane_assert_refused(db, .None, cache, "build.lock", "regular file only you can write")
+        std.sys.Fs.remove(host_build)?
+
+        mtb_write("$root/target-file", "")?
+        std.os.symlink("$root/target-file", host_build)?
+        build_lane_assert_refused(db, .None, cache, "build.lock", "regular file only you can write")
+        std.sys.Fs.remove(host_build)?
+
+        std.os.mkdir(host_build, 0o700)?
+        build_lane_assert_refused(db, .None, cache, "build.lock", "regular file only you can write")
+        std.sys.Fs.remove_tree(host_build)?
+
+        mtb_write(host_build, "")?
+        for bad_mode in ["0660", "0664", "0666", "0602"] {
+            rt_run_cmd("chmod", bad_mode, host_build)?
+            build_lane_assert_refused(
+                db, .None, cache, "build.lock", "regular file only you can write",
+            )
+        }
+        rt_run_cmd("chmod", "0600", host_build)?
+        let cache_fd = std.os.DirFd.open_dir_nofollow(cache)?
+        defer std.os.DirFd.close_quiet(move cache_fd)
+        cache_fd.link_at_bytes("build.lock", cache_fd, "alias.lock", 0)?
+        build_lane_assert_refused(db, .None, cache, "build.lock", "hard-linked build cursor lock")
+        std.sys.Fs.remove("$cache/alias.lock")?
+
+        rt_run_cmd("chmod", "0775", cache)?
+        build_lane_assert_refused(db, .None, cache, "build.lock", "writable")
+        rt_run_cmd("chmod", "0755", cache)?
+
+        // Incremental build acquires and releases `build.lock`; `--emit-ir` and `--frozen` do not.
+        let proj = "$root/proj"
+        std.sys.Fs.make_dir_all("$proj/a")?
+        mtb_write("$proj/package.blood", "Package { name: \"lane\" }\n")?
+        mtb_write("$proj/a/a.blood", "namespace a\npub fn main() -> u8 { 7 }\n")?
+        let id = k2r_identity()?
+        let run_db = "$root/run-db"
+        let run_cache = k2_cache_dir(run_db)
+        let prof = blood.drive_core.RunProfile.off()
+        let ir_cmd = Command.Build { entry: "a.main", out: "$root/a-ir", emit_ir: true }
+        let ir_res = qv2_run(
+            CliInvocation { db: run_db.clone(), branch: "main", format: .Compact, cmd: ir_cmd },
+            proj, mut QueryStd {}, id, mut prof,
+        )?
+        assert ir_res.code == 0
+        assert !(std.sys.Fs.exists("$run_cache/build.lock") ?? true)
+        assert !(std.sys.Fs.exists("$run_cache/image.lock") ?? true)
+
+        let rel_cmd = Command.Build { entry: "a.main", out: "$root/a-bin" }
+        let rel_res = qv2_run(
+            CliInvocation {
+                db: run_db.clone(), branch: "main", format: .Compact, cmd: rel_cmd.clone(),
+            },
+            proj, mut QueryStd {}, id, mut prof,
+        )?
+        assert rel_res.code == 0
+        assert mtb_mode("$run_cache/build.lock") == 0o600
+        assert build_lane_can_lock("$run_cache/build.lock")?
+
+        // A hard-linked `build.lock` blocks unfrozen builds (code 2) without touching `--frozen`.
+        let chk_res = qv2_run(
+            CliInvocation {
+                db: run_db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] },
+            },
+            proj, mut QueryStd {}, id, mut prof,
+        )?
+        assert chk_res.code == 0
+        let run_cache_fd = std.os.DirFd.open_dir_nofollow(run_cache)?
+        defer std.os.DirFd.close_quiet(move run_cache_fd)
+        run_cache_fd.link_at_bytes("build.lock", run_cache_fd, "dup.lock", 0)?
+        let bad_res = qv2_run(
+            CliInvocation { db: run_db.clone(), branch: "main", format: .Compact, cmd: rel_cmd },
+            proj, mut QueryStd {}, id, mut prof,
+        )?
+        assert bad_res.code == 2
+        assert bad_res.text.contains("hard-linked build cursor lock")
+        let frozen_cmd = Command.Build { entry: "a.main", out: "$root/a-frozen" }
+        let frozen_res = qv2_run(
+            CliInvocation {
+                db: run_db, branch: "main", frozen: true, format: .Compact, cmd: frozen_cmd,
+            },
+            proj, mut QueryStd {}, id, mut prof,
+        )?
+        assert frozen_res.code == 0
+    }
+}

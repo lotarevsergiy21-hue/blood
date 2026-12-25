@@ -26,8 +26,6 @@ priv const RUN_POSIX_OWNER_RWX: u16 = 0o700
 priv const RUN_POSIX_GROUP_OTHER_MASK: u16 = 0o077
 /// POSIX world write bit (`0o002`).
 priv const RUN_POSIX_WORLD_WRITE: u16 = 0o002
-/// Owner-only `0o600` for a new workspace run lock.
-priv const RUN_LOCK_MODE: u32 = 0o600
 /// Private executable names one process tries before it gives up.
 priv const RUN_PRIVATE_NAME_TRIES: u64 = 1024
 /// Upper bounds on one orphan sweep pass in `<db>/run`.
@@ -796,12 +794,6 @@ priv fn run_open_workspace_run_dir(
     }
 }
 
-/// Whether only `uid` can change the file `st` describes. Windows has no owner or mode bits here.
-priv fn run_file_stat_private(st: std.sys.CStat, uid: u32) -> bool {
-    if std.os.target() is .Windows { return true }
-    std.sys.stat_uid(st) == uid && (std.sys.stat_mode(st) & RUN_POSIX_GROUP_OTHER_WRITE) == 0
-}
-
 /// Whether `st` is a regular file only `uid` can change, and executable on POSIX.
 priv fn run_file_stat_private_exec(st: std.sys.CStat, uid: u32) -> bool {
     if !(std.sys.stat_meta(st).kind is .File) || !run_file_stat_private(st, uid) { return false }
@@ -852,37 +844,11 @@ priv fn run_lock_key(
     uid: u32,
     fmt: blood.diag.RenderFormat,
 ) -> std.os.Fd needs { std.os.Libc } fails { blood.diag.Rendered } {
-    let leaf = "$key.lock"
-    let shown = std.path.join_in(std.path.host_flavor(), run_dir, leaf)
-    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
-    let lock: std.os.Fd = match move (try run_fd.open_at_bytes(leaf, flags, RUN_LOCK_MODE)) {
-        .Ok(fd) => fd
-        .Err(std.os.Errno { code }) => {
-            if code == std.os.ELOOP || code == std.os.EISDIR {
-                fail cli_usage_refusal("refusing run lock at $shown: it must be a regular file only you can write", fmt)
-            }
-            fail blood.diag.Rendered { text: "error: cannot open '$shown' (errno $code)\n", code: 2 }
-        }
+    try {
+        qv2_lock_private_file(run_fd, run_dir, "$key.lock", uid, "run lock")?
+    } catch {
+        HostRefusal { text, .. } => fail cli_usage_refusal(text, fmt)
     }
-    {
-        errdefer std.os.close_quiet(move lock)
-        let st: std.sys.CStat = match (try lock.borrow().fstat()) {
-            .Ok(value) => value
-            .Err(std.os.Errno { code }) => fail blood.diag.Rendered { text: "error: cannot stat '$shown' (errno $code)\n", code: 2 }
-        }
-        if !(std.sys.stat_meta(st).kind is .File && run_file_stat_private(st, uid)) {
-            fail cli_usage_refusal("refusing run lock at $shown: it must be a regular file only you can write", fmt)
-        }
-        if std.sys.stat_nlink(st) > 1 {
-            fail cli_usage_refusal("refusing hard-linked run lock at $shown: it must not have multiple links", fmt)
-        }
-        provide { std.sys.SystemFs } {
-            try { std.sys.Fs.lock(lock, .Exclusive)? } catch {
-                std.sys.IoError { kind, .. } => fail blood.diag.Rendered { text: "error: cannot lock '$shown': ${kind.message()}\n", code: 2 }
-            }
-        }
-    }
-    move lock
 }
 
 priv fn run_all_digits(s: str) -> bool {

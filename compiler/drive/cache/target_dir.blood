@@ -7,6 +7,8 @@ namespace blood.drive
 
 /// POSIX owner-only `0o700` permission mode.
 priv const RUN_POSIX_MODE_0700: u32 = 0o700
+/// Owner-only `0o600` permission mode for a private workspace run or build-cursor lock file.
+priv const RUN_LOCK_MODE: u32 = 0o600
 /// POSIX group and other write bits (`0o022`).
 priv const RUN_POSIX_GROUP_OTHER_WRITE: u16 = 0o022
 /// POSIX sticky bit (`0o1000`).
@@ -35,6 +37,65 @@ priv struct Qv2TargetDirPin {
 priv fn dir_mode_write_ok(mode: u16, policy: TargetDirWritePolicy) -> bool {
     let sticky_ok = (policy is .AllowSticky) && (mode & RUN_POSIX_STICKY) != 0
     (mode & RUN_POSIX_GROUP_OTHER_WRITE) == 0 || sticky_ok
+}
+
+/// Whether only `uid` can change the file `st` describes. Windows has no owner or mode bits here.
+priv fn run_file_stat_private(st: std.sys.CStat, uid: u32) -> bool {
+    if std.os.target() is .Windows { return true }
+    std.sys.stat_uid(st) == uid && (std.sys.stat_mode(st) & RUN_POSIX_GROUP_OTHER_WRITE) == 0
+}
+
+/// Open `leaf` inside the pinned directory `dir_fd` (`0o600`, `O_NOFOLLOW`, `O_CLOEXEC`),
+/// verify it is a single-link regular file writable only by `uid`, and wait for an exclusive
+/// advisory `flock`. Opened `O_RDWR` so Linux NFS byte-range emulation works.
+priv fn qv2_lock_private_file(
+    dir_fd: std.os.DirFd,
+    dir_path: str,
+    leaf: str,
+    uid: u32,
+    label: str,
+) -> std.os.Fd needs { std.os.Libc } fails { HostRefusal } {
+    let shown = std.path.join_in(std.path.host_flavor(), dir_path, leaf)
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+        | std.os.o_nofollow()
+    let lock: std.os.Fd = match move (try dir_fd.open_at_bytes(leaf, flags, RUN_LOCK_MODE)) {
+        .Ok(fd) => fd
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.ELOOP || code == std.os.EISDIR {
+                fail HostRefusal {
+                    text: "refusing $label at $shown: it must be a regular file only you can write",
+                }
+            }
+            fail HostRefusal { text: "cannot open '$shown' (errno $code)" }
+        }
+    }
+    {
+        errdefer std.os.close_quiet(move lock)
+        let st: std.sys.CStat = match (try lock.borrow().fstat()) {
+            .Ok(value) => value
+            .Err(std.os.Errno { code }) => {
+                fail HostRefusal { text: "cannot stat '$shown' (errno $code)" }
+            }
+        }
+        if !(std.sys.stat_meta(st).kind is .File && run_file_stat_private(st, uid)) {
+            fail HostRefusal {
+                text: "refusing $label at $shown: it must be a regular file only you can write",
+            }
+        }
+        if std.sys.stat_nlink(st) > 1 {
+            fail HostRefusal {
+                text: "refusing hard-linked $label at $shown: it must not have multiple links",
+            }
+        }
+        provide { std.sys.SystemFs } {
+            try { std.sys.Fs.lock(lock, .Exclusive)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    fail HostRefusal { text: "cannot lock '$shown': ${kind.message()}" }
+                }
+            }
+        }
+    }
+    move lock
 }
 
 priv fn run_split_dir_parent_leaf_in(
@@ -256,6 +317,22 @@ priv fn qv2_ensure_child_dir(
     move next
 }
 
+/// Open (creating if absent) `<db>` and `<db>/k2-cache` with safe POSIX modes (`0o755` when
+/// created, matching [[run_open_or_create_db_dir]] and [[qv2_check_target_dir_fd]]), returning the
+/// pinned `k2-cache` directory descriptor.
+priv fn qv2_open_db_and_cache(
+    db: str,
+    euid: u32,
+) -> std.os.DirFd needs { std.os.Libc } fails { HostRefusal } {
+    let flavor = std.path.host_flavor()
+    let clean_db = k2_strip_trailing_dot_segs(flavor, db)
+    let db_fd = run_open_or_create_db_dir(clean_db, euid)?
+    defer std.os.DirFd.close_quiet(move db_fd)
+    let cache_path = std.path.join_in(flavor, clean_db, K2_CACHE_LEAF)
+    let cache_fd = qv2_ensure_child_dir(db_fd, K2_CACHE_LEAF, cache_path, euid)?
+    move cache_fd
+}
+
 /// Ensure `<db>` and `<db>/k2-cache` exist with safe POSIX modes (`0o755` when created, matching
 /// [[run_open_or_create_db_dir]] and [[qv2_check_target_dir_fd]]) before opening the store for a
 /// `.BranchGreen` cross-target build.
@@ -263,13 +340,36 @@ priv fn qv2_ensure_db_and_cache(
     db: str,
     euid: u32,
 ) needs { std.os.Libc } fails { HostRefusal } {
-    let flavor = std.path.host_flavor()
-    let clean_db = k2_strip_trailing_dot_segs(flavor, db)
-    let db_fd = run_open_or_create_db_dir(clean_db, euid)?
-    defer std.os.DirFd.close_quiet(move db_fd)
-    let cache_path = std.path.join_in(flavor, clean_db, K2_CACHE_LEAF)
-    let cache_fd = qv2_ensure_child_dir(db_fd, K2_CACHE_LEAF, cache_path, euid)?
+    let cache_fd = qv2_open_db_and_cache(db, euid)?
     std.os.DirFd.close_quiet(move cache_fd)
+}
+
+/// Acquire the exclusive advisory lock `leaf` (`build.lock` or `image.lock`) inside the target
+/// cache root (`<db>/k2-cache` for the host target, or `<db>/k2-cache/targets/<digest_hex>`
+/// for cross targets), creating missing parent directories with safe POSIX modes without creating
+/// `build/` or `image/`. Closing the returned descriptor releases the lane; the lock file is
+/// never unlinked so blocked waiters never race on inode replacement.
+priv fn qv2_lock_build_lane(
+    db: str,
+    target_digest: Option<str>,
+    target_root: str,
+    leaf: str,
+) -> std.os.Fd needs { std.os.Libc } fails { HostRefusal } {
+    let euid = blood.drive_core.dir_cache_euid()
+    let dir_fd: std.os.DirFd = match target_digest {
+        .Some(hex) => match move qv2_open_target_cache_dir_for(db, hex, "", .EnsureCreated, euid)? {
+            .Some(pin) => {
+                let Qv2TargetDirPin { dir, cursor, .. } = move pin
+                if move cursor is .Some(c) { std.os.DirFd.close_quiet(move c) }
+                move dir
+            }
+            .None => fail HostRefusal { text: "cannot open target cache directory '$target_root'" }
+        }
+        .None => qv2_open_db_and_cache(db, euid)?
+    }
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let fd = qv2_lock_private_file(dir_fd, target_root, leaf, euid, "build cursor lock")?
+    move fd
 }
 
 /// Traverse (and under `EnsureCreated`, create) `k2-cache/targets/<digest_hex>/<leaf>` inside
