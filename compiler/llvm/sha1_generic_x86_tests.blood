@@ -1,0 +1,171 @@
+/// Regression tests for x86-64 `SimdIsa.Generic` SHA-NI runtime dispatch (`CryptoSha1Blocks`).
+namespace compiler
+
+/// Confirm baseline x86-64 assembly keeps SHA-NI, SSE3/SSSE3/SSE4.1, and VEX/EVEX instructions
+/// strictly inside the target-feature-gated `__blood_sha1_shani` helper.
+priv fn assert_x86_generic_sha1_isolated(asm: str) {
+    assert_x86_sha1_isolated(asm)
+    let forbidden = [
+        "pshufb", "pextrb", "pextrd", "pextrq", "pinsrb", "pinsrd", "pinsrq",
+        "palignr", "pblend", "blendp", "insertps", "extractps", "pmovzx", "pmovsx",
+        "movddup", "movshdup", "movsldup", "lddqu", "ptest", "roundp", "rounds",
+        "dpps", "dppd", "mpsadbw", "phminposuw", "packusdw", "pcmpeqq", "pcmpgtq",
+        "pmaxsb", "pmaxsd", "pmaxuw", "pmaxud", "pminsb", "pminsd", "pminuw", "pminud",
+        "pmulld", "pmuldq", "phadd", "phsub", "pmaddubsw", "pmulhrsw", "psign", "pabs",
+        "v",
+    ]
+    let in_hw = false
+    let saw_hw = false
+    for line in asm.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.ends_with("-- Begin function __blood_sha1_shani")
+            || trimmed.ends_with("-- Begin function ___blood_sha1_shani")
+        {
+            in_hw = true
+            saw_hw = true
+        } else if trimmed.ends_with("-- End function") {
+            in_hw = false
+        } else if !in_hw && !trimmed.starts_with("#") && !trimmed.starts_with("//")
+            && !trimmed.starts_with(".") && !trimmed.ends_with(":")
+        {
+            for pfx in forbidden {
+                assert !trimmed.starts_with(pfx)
+            }
+        }
+    }
+    assert saw_hw
+    assert !in_hw
+}
+
+test "x86-64 SimdIsa.Generic lowers CryptoSha1Blocks via cached SHA-NI CPUID probe" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let shani_hdr = "define internal fastcc void @__blood_sha1_shani("
+        let disp_hdr = "define internal fastcc i1 @__blood_sha1_x86_dispatch("
+        for cpu in ["", "x86-64"] {
+            let attrs = TargetCpuAttrs { cpu: cpu.clone(), features: "" }
+            let ir = sha1_ir_for("x86_64-unknown-linux-gnu", .Generic, attrs)?
+            assert ir.contains("@__blood_cpuid_shani")
+            assert ir.contains("@__blood_sha1_x86_dispatch")
+            assert ir.contains("@__blood_sha1_shani")
+            assert !ir.contains("getauxval")
+            assert !ir.contains("@__blood_hwcap_sha1")
+            let shani_part = ir.split(shani_hdr)
+            assert shani_part.len() == 2
+            let shani_sig = shani_part[1].split("\n")[0]
+            assert shani_sig.ends_with(") #2 {")
+            assert !shani_part[1].split("\n}\n")[0].contains("alloca ")
+            let disp_part = ir.split(disp_hdr)
+            assert disp_part.len() == 2
+            let disp_sig = disp_part[1].split("\n")[0]
+            assert disp_sig.ends_with(") #0 {")
+        }
+
+        let ir_default = sha1_ir_for("x86_64-unknown-linux-gnu", .Generic, TargetCpuAttrs {})?
+        let want_attr = "attributes #2 = { nounwind \"target-features\"=\"+sha,+ssse3,+sse4.1\" }"
+        assert ir_default.contains(want_attr)
+
+        for opt in ["-O3", "-O2", "-O0"] {
+            let flags: Vec<str> = [opt.clone(), "-march=x86-64"]
+            let asm = simd_compile_asm(
+                cc, "sha1_x64_gen_opt", "x86_64-unknown-linux-gnu", flags, ir_default,
+            )?
+            assert asm.contains("sha1rnds4")
+            assert asm.contains("sha1nexte")
+            assert asm.contains("sha1msg1")
+            assert asm.contains("sha1msg2")
+            assert asm.contains("cpuid")
+            assert_x86_generic_sha1_isolated(asm)
+        }
+
+        let ir_cpu = sha1_ir_for(
+            "x86_64-unknown-linux-gnu",
+            .Generic,
+            TargetCpuAttrs { cpu: "x86-64", features: "" },
+        )?
+        let want_cpu = "attributes #2 = { nounwind \"target-cpu\"=\"x86-64\""
+        let want_cpu_full = "${want_cpu} \"target-features\"=\"+sha,+ssse3,+sse4.1\" }"
+        assert ir_cpu.contains(want_cpu_full)
+        let asm_cpu = simd_compile_asm(
+            cc, "sha1_x64_gen_cpu", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64"], ir_cpu,
+        )?
+        assert asm_cpu.contains("sha1rnds4")
+        assert_x86_generic_sha1_isolated(asm_cpu)
+
+        for triple in ["x86_64-apple-darwin", "x86_64-pc-windows-msvc"] {
+            let ir_t = sha1_ir_for(triple, .Generic, TargetCpuAttrs {})?
+            assert ir_t.contains("@__blood_sha1_x86_dispatch")
+            assert ir_t.contains("@__blood_cpuid_shani")
+            let asm_t = simd_compile_asm(
+                cc, "sha1_x64_gen_cross", triple, ["-O3", "-march=x86-64"], ir_t,
+            )?
+            assert asm_t.contains("sha1rnds4")
+            assert asm_t.contains("cpuid")
+            assert_x86_generic_sha1_isolated(asm_t)
+        }
+    }
+}
+
+test "x86-64 SimdIsa.Generic SHA-1 deduplicates with SHA-256 and honors disable gates" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+
+        let unit_both = ir_probe_unit(sha1_probe_wire("x86_64-unknown-linux-gnu", true), [])?
+        unit_both.simd_isa = .Generic
+        let ir_both = emit_fn_unit(unit_both)?
+        assert std.text.count(ir_both, "define internal fastcc void @__blood_sha1_shani(") == 1
+        assert std.text.count(ir_both, "define internal fastcc i1 @__blood_sha1_x86_dispatch(") == 1
+        assert std.text.count(ir_both, "define internal fastcc void @__blood_sha256_shani(") == 1
+        assert std.text.count(ir_both, "define internal fastcc void @__blood_sha256_dispatch(") == 1
+        assert std.text.count(ir_both, "@__blood_cpuid_shani = internal global") == 1
+        assert std.text.count(ir_both, "attributes #2 =") == 1
+        let want_attr = "attributes #2 = { nounwind \"target-features\"=\"+sha,+ssse3,+sse4.1\" }"
+        assert ir_both.contains(want_attr)
+        assert std.text.count(ir_both, "declare <4 x i32> @llvm.bswap.v4i32") == 1
+        let asm_both = simd_compile_asm(
+            cc, "sha1_x64_gen_both", "x86_64-unknown-linux-gnu", ["-O3", "-march=x86-64"], ir_both,
+        )?
+        assert asm_both.contains("sha1rnds4")
+        assert asm_both.contains("sha256rnds2")
+
+        let disabled = [
+            "-sha", "+nosha", "+sha,-sha", "-sha1", "-sha2", "-crypto",
+            "-sse4.1", "-ssse3", "-sse3", "-sse2", "-sse", "+general-regs-only",
+        ]
+        for feat in disabled {
+            let attrs = TargetCpuAttrs { cpu: "", features: feat.clone() }
+            let ir_off = sha1_ir_for("x86_64-unknown-linux-gnu", .Generic, attrs)?
+            assert !sha1_has_helpers(ir_off)
+        }
+        let cpu_off = TargetCpuAttrs { cpu: "x86-64+nosha", features: "" }
+        assert !sha1_has_helpers(sha1_ir_for("x86_64-unknown-linux-gnu", .Generic, cpu_off)?)
+
+        let wire = sha1_probe_wire("x86_64-unknown-linux-gnu", false)
+        let unit_mc = fixture_unit_input(wire, 0, StepCount.Shared, false)?
+        unit_mc.simd_isa = .Generic
+        unit_mc.monotonic_contracts = true
+        let ir_mc = emit_fn_unit(unit_mc)?
+        assert !sha1_has_helpers(ir_mc)
+        assert ir_mc.contains("%s1_oob_")
+        assert ir_mc.contains("= or i1 false, false")
+        let _ = simd_compile_asm(
+            cc, "sha1_x64_gen_mc", "x86_64-unknown-linux-gnu", ["-O0", "-march=x86-64"], ir_mc,
+        )?
+
+        let non_x86 = [
+            "aarch64-unknown-linux-gnu",
+            "aarch64-linux-android",
+            "aarch64-apple-darwin",
+            "aarch64-pc-windows-msvc",
+            "wasm32-unknown-unknown",
+        ]
+        for triple in non_x86 {
+            let ir_other = sha1_ir_for(triple, .Generic, TargetCpuAttrs {})?
+            assert !sha1_has_helpers(ir_other)
+            assert !ir_other.contains("getauxval")
+        }
+    }
+}

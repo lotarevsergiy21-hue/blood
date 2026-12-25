@@ -260,10 +260,6 @@ test "clang lowers CryptoSha1Blocks to false without helpers on Windows ARM64, w
         let cc = ir_judge_cc()
         assert cc != ""
 
-        let ir_gen = sha1_ir_for("x86_64-unknown-linux-gnu", SimdIsa.Generic, TargetCpuAttrs {})?
-        assert !sha1_has_helpers(ir_gen)
-        let _ = simd_compile_asm(cc, "sha1_x64_gen", "x86_64-unknown-linux-gnu", ["-O3"], ir_gen)?
-
         let off_x64: Vec<str> = ["-sha", "+nosha", "+sha,-sha", "-sha1", "+nosha1", "-sha2", "+nosha2", "-crypto", "+nocrypto", "-sse3", "-ssse3", "-sse4.1", "-sse2", "-sse"]
         for f in off_x64 {
             let ir_off = sha1_ir_for("x86_64-unknown-linux-gnu", SimdIsa.X86Avx2, TargetCpuAttrs { cpu: "", features: f.clone() })?

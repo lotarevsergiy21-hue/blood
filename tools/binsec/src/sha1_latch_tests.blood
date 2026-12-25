@@ -1,0 +1,29 @@
+/// Regression tests verifying `blood_binsec` enforces the 1-byte `__blood_cpuid_shani` latch for
+/// `__blood_sha1_x86_dispatch` and `__blood_sha1_shani`.
+namespace blood_binsec
+
+test "ELF model requires and latches __blood_cpuid_shani for SHA-1 x86-64 helpers" {
+    for sym in ["__blood_sha1_x86_dispatch", "__blood_sha1_shani"] {
+        let missing_nm = "0000000000001100 T __blood_trap_assert\n"
+        missing_nm.push("0000000000001200 t ${sym}\n")
+        let missing = ElfInputs { phdrs: "", shdrs: "", nm: missing_nm, nms: "", plt: "" }
+        match (try build_env_ini(missing, "b")) {
+            .Err(DriverError.Runtime { message }) => assert message.contains("__blood_cpuid_shani")
+            _ => assert false
+        }
+    }
+
+    let present_nm = "0000000000001100 T __blood_trap_assert\n"
+    present_nm.push("0000000000001200 t __blood_sha1_x86_dispatch\n")
+    present_nm.push("0000000000001280 t __blood_sha1_shani\n")
+    present_nm.push("0000000000003000 b __blood_cpuid_shani\n")
+    let present = ElfInputs {
+        phdrs: "",
+        shdrs: "",
+        nm: present_nm,
+        nms: "0000000000003000 0000000000000001 b __blood_cpuid_shani\n",
+        plt: "",
+    }
+    let ini = build_env_ini(present, "b")?
+    assert ini.contains("@[0x0000000000003000, 1] := 1")
+}
