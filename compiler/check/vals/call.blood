@@ -287,9 +287,81 @@ pub fn v_local_use(mut s: State, local: u32, move path: Vec<VStep>, ty: blood.Ty
 }
 // ---------- bodies (closures, block literals, concurrent arms) ----------
 
-/// Closes operand gaps in order. Form buffer element lends and reads a later operand may
-/// invalidate in their own gaps. Other places stay lazy until they are consumed.
+/// Whether forming lazy value `n` steps through an index or buffer get that can trap on bounds.
+priv fn v_has_index(s: State, n: u32) -> bool {
+    loop (cur: u32 = n, steps: u64 = 0) {
+        if steps >= s.vals.len() || cur.to_u64() >= s.vals.len() { break false }
+        match s.vals[cur.to_u64()].shape {
+            .Place { path, .. } => break path.any({ st => st is .Index })
+            .Project { base, path } => {
+                if path.any({ st => st is .Index }) { break true }
+                continue(base, steps + 1)
+            }
+            .Use { place, .. } => continue(place, steps + 1)
+            .Get => break true
+            .Temp | .Dead | .Bytes => break false
+        }
+    }
+}
+
+/// Whether the straight-line segment from `cont` to `end` may call, branch, leave early, or hit an
+/// unfilled deferred gap. Shares `budget` across sibling segments so the full scan stays linear.
+priv fn v_segment_may_leave(
+    s: State,
+    cont: blood.cfg.BlockId,
+    end: Option<blood.cfg.BlockId>,
+    mut budget: u64,
+) -> bool {
+    let .Some(end_bb) = end else { return true }
+    loop (cur: blood.cfg.BlockId = cont) {
+        if budget == 0 { break true }
+        budget -= 1
+        let .Some(b) = s.b.blocks.get_view(blood.Ordinal.index(cur)) else { break true }
+        for op_id in b.ops {
+            let oi = blood.Ordinal.index(op_id)
+            if oi < s.b.g.ops.rows.len() && s.b.g.ops.rows[oi] is .Call { return true }
+        }
+        if cur == end_bb { break false }
+        match b.term {
+            .Goto { to } => continue(to)
+            .Open | .Branch | .Switch | .Fallible | .Return | .Raise | .Unreachable | .Trap
+                | .Nonlocal | .Interrupt => break true
+        }
+    }
+}
+
+/// Exclusive upper bound of operand indices followed by a segment that may call or leave early.
+/// Scans each inter-gap segment at most once in reverse, returning `0` when all are straight-line.
+priv fn v_leave_before(s: State, args: Vec<CArg>) -> u64 {
+    if args.len() < 2 { return 0 }
+    let any_indexed = for i in 0..(args.len() - 1) {
+        if args[i].gap is .Some((entry, _))
+            && s.b.blocks[blood.Ordinal.index(entry)].term is .Open
+            && v_has_index(s, args[i].value)
+        {
+            break true
+        }
+    } else { false }
+    if !any_indexed { return 0 }
+    let next_stop = s.b.at
+    let budget = s.b.blocks.len()
+    let k = args.len()
+    while k > 0 {
+        k -= 1
+        let .Some((entry, cont)) = args[k].gap else { continue }
+        if k + 1 < args.len() && v_segment_may_leave(s, cont, next_stop, mut budget) {
+            return k + 1
+        }
+        next_stop = .Some(entry)
+    }
+    0
+}
+
+/// Closes operand gaps in order. Form buffer element lends, indexed reads ahead of a later call
+/// or possible early exit, and reads a later operand may invalidate in their own gaps. Other
+/// places stay lazy until they are consumed.
 pub fn v_settle_args(env: Env, mut s: State, args: Vec<CArg>) fails { blood.Unsupported } {
+    let leave_before = v_leave_before(s, args)
     for i in 0..args.len() {
         let Option.Some((entry, cont)) = args[i].gap else { continue }
         // A gap already closed (an earlier settle of the same operands) stays as it is.
@@ -298,11 +370,17 @@ pub fn v_settle_args(env: Env, mut s: State, args: Vec<CArg>) fails { blood.Unsu
         let span = s.b.span
         s.b.at = Option.Some(entry)
         let since = if i + 1 < args.len() { CMark { block: args[i + 1].block, op: args[i + 1].mark } } else { v_mark(s) }
-        // A buffer element lend can trap on bounds even if the next operand writes nothing.
-        // Form it here so a later call or early exit cannot run ahead of that check.
+        // An indexed read or buffer element lend can trap on bounds even if the next operand
+        // writes nothing. Form it here so a later call or early exit cannot run ahead of it.
         let value = args[i].value
         let indexed_lend = i + 1 < args.len() && v_is_lend(env, s, value) && !v_local_root(s, value)
-        if indexed_lend || v_lazy_hit(s, value, since) { let _ = v_value(env, mut s, value)? }
+        let indexed_before_exit = !indexed_lend && i < leave_before && v_has_index(s, value)
+        if indexed_lend || indexed_before_exit || v_lazy_hit(s, value, since) {
+            match v_field_value(env, mut s, value)? {
+                .Some(temp) => s.vals[value.to_u64()].shape = .Temp { temp }
+                .None => s.vals[value.to_u64()].shape = .Dead
+            }
+        }
         if !s.b.is_dead() { s.b.end(blood.cfg.Term.Goto { to: cont })? }
         s.b.at = saved
         s.b.span = span

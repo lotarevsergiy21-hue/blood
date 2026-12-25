@@ -449,3 +449,182 @@ fn entry() -> u64 { let (n, _) = probe(Pair { n: 42u64 }); n }
 """
     assert check_k2_run([], scalar, "eo.entry", 200000)? == 42u64
 }
+
+priv fn eval_order_traps_bounds(
+    std_files: Vec<(str, str)>,
+    src: str,
+    entry: str,
+) -> bool fails {
+    blood.drive.CloseFault,
+    NotFound,
+    blood.Unsupported,
+    blood.Rejected,
+    blood.eval.Gap,
+} {
+    try {
+        let _ = check_k2_run(std_files, src, entry, 400000)?
+        false
+    } catch {
+        blood.eval.Trap { kind, .. } => kind is .BoundsCheck
+        _ => ?
+    }
+}
+
+test "indexed operands trap on bounds before a later early exit" {
+    let src = """
+namespace app
+struct Bad {}
+struct Pair { a: u64, b: u64 }
+struct Triple { a: u64, b: u64, c: u64 }
+fn nope() -> u64 fails { Bad } { fail Bad {} }
+fn nope_str() -> str fails { Bad } { fail Bad {} }
+fn one_vec() -> std.Vec<u64> {
+    let v = std.Vec.new<u64>()
+    std.Vec.push<u64>(mut v, 10)
+    v
+}
+fn vec_add(v: std.Vec<u64>, i: u64) -> u64 fails { Bad } { v[i] + nope()? }
+fn vec_lt(v: std.Vec<u64>, i: u64) -> bool fails { Bad } { v[i] < nope()? }
+fn arr_add(xs: [u64; 3], i: u64) -> u64 fails { Bad } { xs[i] + nope()? }
+fn slice_add(xs: [u64], i: u64) -> u64 fails { Bad } { xs[i] + nope()? }
+fn nested_add(v: std.Vec<std.Vec<u64>>, i: u64) -> u64 fails { Bad } { v[0][i] + nope()? }
+fn tup_field_add(v: std.Vec<(u64, u64)>, i: u64) -> u64 fails { Bad } { v[i].1 + nope()? }
+fn struct_lit(v: std.Vec<u64>, i: u64) -> Pair fails { Bad } { Pair { a: v[i], b: nope()? } }
+fn triple_lit(v: std.Vec<u64>, i: u64, y: u64) -> Triple fails { Bad } {
+    Triple { a: v[i], b: y, c: nope()? }
+}
+fn tuple_lit(v: std.Vec<u64>, i: u64) -> (u64, u64) fails { Bad } { (v[i], nope()?) }
+fn array_lit(v: std.Vec<u64>, i: u64) -> [u64; 2] fails { Bad } { [v[i], nope()?] }
+fn str_eq(xs: [str; 1], i: u64) -> bool fails { Bad } { xs[i] == nope_str()? }
+fn rhs_return(v: std.Vec<u64>, i: u64) -> u64 { v[i] + (return 77) }
+fn rhs_cond_return(v: std.Vec<u64>, i: u64, c: bool) -> u64 {
+    v[i] + (if c { return 77 } else { 2 })
+}
+fn rhs_break(v: std.Vec<u64>, i: u64) -> u64 {
+    let acc: u64 = 0
+    for _ in 0..1 { acc = v[i] + (break) }
+    acc
+}
+fn rhs_continue(v: std.Vec<u64>, i: u64) -> u64 {
+    let acc: u64 = 0
+    for _ in 0..1 { acc = v[i] + (continue) }
+    acc
+}
+fn oob_vec_add() -> u64 { vec_add(one_vec(), 5) ?? 99 }
+fn oob_vec_lt() -> u64 { if vec_lt(one_vec(), 5) ?? false { 1 } else { 0 } }
+fn oob_arr_add() -> u64 { arr_add([1, 2, 3], 3) ?? 99 }
+fn oob_slice_add() -> u64 { let a: [u64; 3] = [1, 2, 3]; slice_add(a, 3) ?? 99 }
+fn oob_nested() -> u64 {
+    let outer = std.Vec.new<std.Vec<u64>>()
+    std.Vec.push<std.Vec<u64>>(mut outer, one_vec())
+    nested_add(outer, 3) ?? 99
+}
+fn oob_tup_field() -> u64 {
+    let v = std.Vec.new<(u64, u64)>()
+    std.Vec.push<(u64, u64)>(mut v, (1, 2))
+    tup_field_add(v, 3) ?? 99
+}
+fn oob_struct() -> u64 { (struct_lit(one_vec(), 5) ?? Pair { a: 0, b: 0 }).a }
+fn oob_triple() -> u64 { (triple_lit(one_vec(), 5, 7) ?? Triple { a: 0, b: 0, c: 0 }).a }
+fn oob_tuple() -> u64 { (tuple_lit(one_vec(), 5) ?? (0, 0)).0 }
+fn oob_array() -> u64 { (array_lit(one_vec(), 5) ?? [0, 0])[0] }
+fn oob_str_eq() -> u64 { if str_eq(["hi"], 2) ?? false { 1 } else { 0 } }
+fn oob_return() -> u64 { rhs_return(one_vec(), 5) }
+fn oob_cond_return() -> u64 { rhs_cond_return(one_vec(), 5, true) }
+fn oob_break() -> u64 { rhs_break(one_vec(), 5) }
+fn oob_continue() -> u64 { rhs_continue(one_vec(), 5) }
+fn ok_all() -> u64 {
+    let v = one_vec()
+    let a: [u64; 3] = [1, 2, 3]
+    let r1 = vec_add(v, 0) ?? 1
+    let r2 = arr_add(a, 2) ?? 2
+    let r3 = slice_add(a, 1) ?? 3
+    let r4 = rhs_return(v, 0)
+    let r5 = rhs_cond_return(v, 0, false)
+    let r6 = rhs_break(v, 0)
+    let r7 = rhs_continue(v, 0)
+    let r8 = if str_eq(["hi"], 0) ?? true { 4 } else { 0 }
+    let r9 = (triple_lit(v, 0, 7) ?? Triple { a: 5, b: 0, c: 0 }).a
+    r1 + r2 + r3 + r4 + r5 + r6 + r7 + r8 + r9
+}
+"""
+    let std_files: Vec<(str, str)> = [("vec.blood", FSP_STD), ("rt.blood", FSP_RT)]
+    let oob_entries = [
+        "app.oob_vec_add",
+        "app.oob_vec_lt",
+        "app.oob_arr_add",
+        "app.oob_slice_add",
+        "app.oob_nested",
+        "app.oob_tup_field",
+        "app.oob_struct",
+        "app.oob_triple",
+        "app.oob_tuple",
+        "app.oob_array",
+        "app.oob_str_eq",
+        "app.oob_return",
+        "app.oob_cond_return",
+        "app.oob_break",
+        "app.oob_continue",
+    ]
+    for entry in oob_entries {
+        assert eval_order_traps_bounds(std_files, src, entry)?
+    }
+    assert check_k2_run(std_files, src, "app.ok_all", 400000)? == 104
+}
+
+test "indexed operand settles before a later call" {
+    let src = """
+fn side() -> u64 { 1 }
+fn f(xs: [u64; 2], i: u64) -> u64 { xs[i] + side() }
+"""
+    let fx = cp_source(src)?
+    let ops = eo_entry_ops(fx.cfg)
+    let read_at = eo_first_indexed_read(fx.cfg, ops, 0)
+    let call_at = eo_first_slot_call(fx.cfg, ops)
+    assert eo_lt(read_at, call_at)
+}
+
+test "indexed view field and split tuple match leaf settle cleanly before a later exit" {
+    let view_src = """
+namespace app
+struct Bad {}
+struct Holder { a: view u64, b: u64 }
+fn nope() -> u64 fails { Bad } { fail Bad {} }
+fn build(v: std.Vec<u64>, i: u64) -> u64 fails { Bad } {
+    let h = Holder { a: v[i], b: nope()? }
+    h.a + h.b
+}
+fn oob() -> u64 {
+    let v = std.Vec.new<u64>()
+    std.Vec.push<u64>(mut v, 7)
+    build(v, 4) ?? 99
+}
+fn ok() -> u64 {
+    let v = std.Vec.new<u64>()
+    std.Vec.push<u64>(mut v, 7)
+    build(v, 0) ?? 99
+}
+"""
+    let std_files: Vec<(str, str)> = [("vec.blood", FSP_STD), ("rt.blood", FSP_RT)]
+    assert eval_order_traps_bounds(std_files, view_src, "app.oob")?
+    assert check_k2_run(std_files, view_src, "app.ok", 400000)? == 99
+
+    let match_src = """
+namespace std.sync
+@interior_mut
+pub struct Cell { pub raw: u64 }
+pub enum State { Locked { cell: Cell }, Empty }
+pub struct Bad {}
+pub fn nope() -> bool fails { Bad } { fail Bad {} }
+pub fn probe(xs: [State; 2], i: u64) -> u64 fails { Bad } {
+    match (xs[i], nope()?) {
+        (.Locked { cell: _ }, true) => 1
+        _ => 0
+    }
+}
+"""
+    let p = blood.own.compile_probe_closed("${blood.own.STRICT_STD}${match_src}", ".probe")?
+    assert p.verdict == "accepted"
+    let checked = blood.own.check_body_full(p.cfg.clone(), p.env, p.callees, .None)?
+    let _ = blood.link.plan_unit(checked, [], p.env)?
+}
