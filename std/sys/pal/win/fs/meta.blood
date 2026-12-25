@@ -427,6 +427,31 @@ priv fn win_stat_wide_vec(wide: Vec<u16>, mut st: std.sys.CStat, follow_links: b
     if err_code != 0 { fail std.os.Errno { code: err_code } }
 }
 
+/// Stats an encoded wide path in `stk` or `heap` into `st`, keeping the active buffer live
+/// through `win_wide_keep_alive_nul` across `win_stat_ptr` (`mut stk` keeps it caller-backed).
+priv fn win_stat_encoded(
+    enc: std.sys.WinWideEncoded,
+    mut stk: std.sys.WinWideScratch,
+    heap: [u16],
+    mut st: std.sys.CStat,
+    follow_links: bool,
+) fails { std.os.Errno } {
+    let path_ptr = match enc.storage {
+        .Stack => win_wide_scratch_addr(stk),
+        .Heap => win_fs_u16_ptr(heap),
+    }
+    let err_code = try {
+        win_stat_ptr(path_ptr, enc.len, mut st, follow_links)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if !win_wide_keep_alive_nul(enc, stk, heap) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+}
+
 /// Validates and encodes raw UTF-8 `path` bytes into a stack `WinWideScratch` (or `heap`) and
 /// stats it into `st` without allocating an intermediate `str` on `AT_FDCWD` calls.
 priv fn win_stat_path_bytes_mode(
@@ -437,42 +462,19 @@ priv fn win_stat_path_bytes_mode(
     let stk = std.sys.WinWideScratch { units: [0; 272] }
     let heap: Vec<u16> = Vec.new()
     let enc = win_encode_path_bytes_errno(path, mut stk, mut heap)?
-    let path_ptr = match enc.storage {
-        .Stack => win_wide_scratch_addr(stk),
-        .Heap => win_fs_u16_ptr(heap.view_of()),
-    }
-    let err_code = try {
-        win_stat_ptr(path_ptr, enc.len, mut st, follow_links)?
-        0
-    } catch {
-        std.os.Errno { code } => code,
-    }
-    if !win_wide_keep_alive_nul(enc, stk, heap.view_of()) {
-        fail std.os.Errno { code: std.os.EINVAL }
-    }
-    if err_code != 0 { fail std.os.Errno { code: err_code } }
+    win_stat_encoded(enc, mut stk, heap.view_of(), mut st, follow_links)?
 }
 
-priv fn win_stat_path_mode(path: str, mut st: std.sys.CStat, follow_links: bool) fails { std.os.Errno } {
-    let stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
+/// Encodes `path` into a stack `WinWideScratch` (or `heap`) and stats it into `st`.
+priv fn win_stat_path_mode(
+    path: str,
+    mut st: std.sys.CStat,
+    follow_links: bool,
+) fails { std.os.Errno } {
+    let stk = std.sys.WinWideScratch { units: [0; 272] }
     let heap: Vec<u16> = Vec.new()
-    let enc: std.sys.WinWideEncoded = win_encode_path_errno(path, mut stk, mut heap)?
-    let path_ptr: u64 = match enc.storage {
-        std.sys.WinWideStorage.Stack => win_wide_scratch_addr(stk),
-        std.sys.WinWideStorage.Heap => win_fs_u16_ptr(heap.view_of()),
-    }
-    let err_code: i32 = try {
-        win_stat_ptr(path_ptr, enc.len, mut st, follow_links)?
-        0
-    } catch {
-        std.os.Errno { code } => code,
-    }
-    let nul_ok: bool = match enc.storage {
-        std.sys.WinWideStorage.Stack => stk.units[enc.len] == 0u16,
-        std.sys.WinWideStorage.Heap => heap[enc.len] == 0u16,
-    }
-    if !nul_ok { fail std.os.Errno { code: std.os.EINVAL } }
-    if err_code != 0 { fail std.os.Errno { code: err_code } }
+    let enc = win_encode_path_errno(path, mut stk, mut heap)?
+    win_stat_encoded(enc, mut stk, heap.view_of(), mut st, follow_links)?
 }
 
 /// Handle-relative `fstatat` on Windows via `NtCreateFile(RootDirectory = pinned_dir_handle)`.
