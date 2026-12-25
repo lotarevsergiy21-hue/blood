@@ -581,6 +581,45 @@ test "win_join_wide_path anchors root-relative paths to base root while preservi
     assert join_wide_utf8("C:relative", "child")? == "C:relative\\child"
 }
 
+test "win_join_wide_path encodes drive-relative paths standalone instead of appending to base" {
+    assert std.sys.win_nt_rel_wide("D:foo.txt") is .None
+    assert std.sys.win_nt_rel_wide("d:") is .None
+    assert std.path.join_in(.Windows, "C:\\dir", "C:foo.txt") == "C:foo.txt"
+
+    // Drive-relative children replace every base kind (both cross-drive and same-drive).
+    assert join_wide_utf8("\\\\?\\C:\\work", "D:foo.txt")? == "D:foo.txt"
+    assert join_wide_utf8("\\\\?\\C:\\work", "C:bar.txt")? == "C:bar.txt"
+    assert join_wide_utf8("C:\\dir", "D:foo.txt")? == "D:foo.txt"
+    assert join_wide_utf8("C:\\dir", "C:foo.txt")? == "C:foo.txt"
+    assert join_wide_utf8("D:\\dir", "D:foo.txt")? == "D:foo.txt"
+    assert join_wide_utf8("\\\\server\\share\\dir", "D:foo.txt")? == "D:foo.txt"
+    assert join_wide_utf8("\\\\?\\UNC\\server\\share\\dir", "D:foo.txt")? == "D:foo.txt"
+    assert join_wide_utf8("C:relative", "D:foo.txt")? == "D:foo.txt"
+    assert join_wide_utf8("C:relative", "C:bar.txt")? == "C:bar.txt"
+
+    // Bare, lowercase, slash-containing, dot-containing, and single-letter forms match Win32.
+    assert join_wide_utf8("C:\\dir", "D:")? == "D:"
+    assert join_wide_utf8("C:\\dir", "d:foo.txt")? == "d:foo.txt"
+    assert join_wide_utf8("\\\\?\\C:\\dir", "D:sub/foo.txt")? == "D:sub\\foo.txt"
+    assert join_wide_utf8("\\\\?\\C:\\dir", "D:a/../b")? == "D:a\\..\\b"
+    assert join_wide_utf8("C:\\dir", "a:stream")? == "a:stream"
+
+    // Long drive-relative paths stay unprefixed (no invalid `\\?\D:...` prefix).
+    let long_rel = "D:"
+    for _ in 0..260 { long_rel.push("a") }
+    assert join_wide_utf8("\\\\?\\C:\\dir", long_rel)? == long_rel
+
+    // Non-drive-relative colon names, rooted-relative, drive-absolute, and double-sep boundaries.
+    assert join_wide_utf8("C:\\dir", "1:foo.txt")? == "C:\\dir\\1:foo.txt"
+    assert join_wide_utf8("C:\\dir", "ab:stream")? == "C:\\dir\\ab:stream"
+    assert join_wide_utf8("C:\\dir", ":stream")? == "C:\\dir\\:stream"
+    assert join_wide_utf8("C:\\dir", "./a:stream")? == "C:\\dir\\a:stream"
+    assert join_wide_utf8("C:\\dir", "\\foo.txt")? == "C:\\foo.txt"
+    assert join_wide_utf8("C:\\dir", "D:\\foo.txt")? == "D:\\foo.txt"
+    assert join_wide_utf8("C:\\dir", "///foo")? == "\\\\\\foo"
+    assert join_wide_utf8("C:\\dir", "\\\\")? == "\\\\"
+}
+
 test "win_decode_reparse_target rejects odd offsets and odd lengths for symlink and mount point buffers" {
     let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
     {

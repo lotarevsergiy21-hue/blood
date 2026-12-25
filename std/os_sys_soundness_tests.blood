@@ -237,6 +237,8 @@ test "Windows removal guards reject trailing dots, spaces, and incomplete prefix
         "\\\\?\\C:\\v\\ ", "\\\\?\\C:\\v\\foo.", "\\\\?\\C:\\v\\foo ",
         "\\\\?\\C:\\a\\foo.\\b", "\\\\?\\C:\\a\\foo \\b", "\\\\?\\C:\\a\\...\\b",
         "\\\\?\\UNC\\srv\\sh\\v\\...", "\\\\?\\UNC\\srv\\sh\\foo.\\b", vol, glob,
+        // Drive-relative paths carry a prefix and ignore raw_dir like other standalone paths.
+        "C:.\\b", "C:..\\b",
     ]
     for path in ok_standalone {
         assert std.remove_tree_target_in(.Windows, path)? == path
@@ -249,7 +251,7 @@ test "Windows removal guards reject trailing dots, spaces, and incomplete prefix
             assert win_remove_code(.RmdirAtFd, path) == std.os.ENOSYS
         }
     }
-    let ok_relative: Vec<str> = ["a/./b", "a/../b", "C:.\\b", "C:..\\b"]
+    let ok_relative: Vec<str> = ["a/./b", "a/../b"]
     for path in ok_relative {
         assert std.remove_tree_target_in(.Windows, path)? == path
         if !on_windows {

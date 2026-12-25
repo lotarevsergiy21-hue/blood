@@ -180,22 +180,22 @@ pub fn std.sys.win_find_fallback_decision(
     std.sys.WinFindFallbackOutcome.Accept { tag }
 }
 
-/// Whether `rel` carries a drive-absolute, UNC, device, verbatim, or double-separator root so
-/// [[std.sys.win_join_wide_path]] ignores `base_units` and encodes `rel` standalone.
+/// Whether `rel` carries a Windows prefix (via [[std.path.has_win_prefix]], including
+/// drive-relative paths such as `D:foo.txt`) or a double-separator root so
+/// [[std.sys.win_join_wide_path]] and `win_unlink_at` ignore their base and handle `rel`
+/// standalone.
 priv fn win_rel_ignores_base(rel: str) -> bool {
-    match std.path.parse_win_prefix(rel).kind {
-        .DriveAbs | .Unc | .Device | .VerbatimDrive | .VerbatimUnc | .Verbatim => true,
-        .Rooted => rel.len() >= 2
+    std.path.has_win_prefix(rel)
+        || (rel.len() >= 2
             && std.path.is_sep_in(.Windows, rel.byte(0))
-            && std.path.is_sep_in(.Windows, rel.byte(1)),
-        .Relative | .DriveRel => false,
-    }
+            && std.path.is_sep_in(.Windows, rel.byte(1)))
 }
 
 /// Joins relative UTF-8 path `rel` onto a `DirFd`'s wide `base_units`, collapsing `.` and `..`
 /// segments cleanly so `\\?\` verbatim paths remain valid, and returning a NUL-terminated
-/// `Vec<u16>`. If `rel` is already drive-absolute or UNC, ignores `base_units`. If `rel` is
-/// root-relative (a single leading `/` or `\`), resolves it against `base_units`'s root.
+/// `Vec<u16>`. If `rel` carries a Windows prefix (including drive-relative paths) or a
+/// double-separator root, ignores `base_units`. If `rel` is root-relative (a single leading `/` or
+/// `\`), resolves it against `base_units`'s root.
 pub fn std.sys.win_join_wide_path(base_units: [u16], rel: str) -> Vec<u16> {
     if win_rel_ignores_base(rel) {
         return std.sys.to_win32_wide_path(rel)
