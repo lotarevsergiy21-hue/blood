@@ -273,3 +273,208 @@ test "daemon_state: slot isolation, wrong branch, missing head, cap override, an
         assert daemon_state_stats(daemon).session_misses == misses_pre_stores + MAX_SLOT_STORES + 2u64
     }
 }
+
+/// Read aggregate resident stats from an `Option<DaemonState>` slot.
+priv fn hot_reload_stats(
+    slot: Option<DaemonState>,
+) -> blood.query.ResidentStats needs { std.test.Asserts } {
+    if slot is .Some(d) {
+        daemon_state_stats(d)
+    } else {
+        assert false
+        blood.query.ResidentStats {}
+    }
+}
+
+test "daemon_state: HostExport and state-type builds route to build cursor without discards" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let host = blood.drive_core.host_target_triple()
+        if qv2_link_refusal(.HostExport, host, .None) is .Some
+            || qv2_link_refusal(.Dylib, host, .None) is .Some
+        {
+            return
+        }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-daemon-hot-cursor")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        std.sys.Fs.make_dir_all("$root/src")?
+        let manifest = """
+Package {
+    name: "hot"
+    src: "src"
+    ffi: .Some { value: Ffi { symbols: ["plug_*"] } }
+}
+"""
+        ds_put("$root/package.blood", manifest)?
+        let app_v1 = """
+namespace hot
+pub struct State { pub ticks: u64 }
+pub fn main() -> u8 { 0 }
+@export("plug_ver")
+pub fn plug_ver() -> u32 { 1 }
+"""
+        let app_v2 = """
+namespace hot
+pub struct State { pub ticks: u64 }
+pub fn main() -> u8 { 0 }
+@export("plug_ver")
+pub fn plug_ver() -> u32 { 2 }
+"""
+        let app_v3 = """
+namespace hot
+pub struct State { pub ticks: u64 }
+pub fn main() -> u8 { 0 }
+@export("plug_ver")
+pub fn plug_ver() -> u32 { 3 }
+"""
+        ds_put("$root/src/app.blood", app_v1)?
+        let test_src = """
+namespace hot
+test "smoke" { let _ = plug_ver() }
+"""
+        ds_put("$root/src/app_tests.blood", test_src)?
+
+        let id = k2r_identity()?
+        let prof = blood.drive_core.RunProfile.off()
+
+        // 1. Fresh store: `--export-rt` and iterative `--dylib --state-type` stay on
+        // `build/cursor` with zero cache discards and zero finished-artifact receipts.
+        let fresh_db = "$dir/fresh-db"
+        let fresh_cache = k2_cache_dir(fresh_db)
+        let keep = Qv2RunOpts { emit_retention: .Keep }
+        let daemon: Option<DaemonState> = .Some(daemon_state_new())
+        defer {
+            if std.mem.replace(mut daemon, .None) is .Some(d) {
+                let live = move d
+                daemon_state_close(mut live)
+            }
+        }
+        let host_cmd = Command.Build {
+            entry: "hot.main", out: "$dir/host", dev: true, kind: .HostExport,
+        }
+        let r_host = qv2_run_in_resident(
+            mut daemon, ds_inv(fresh_db.clone(), "main", false, host_cmd),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?
+        assert r_host.code == 0
+        assert std.sys.Fs.exists("$fresh_cache/build/cursor/HEAD")?
+        assert bp_receipt(fresh_db) is .None
+        let stats_host = hot_reload_stats(daemon)
+        std.test.assert_msg(
+            stats_host.cache_discarded == 0 && stats_host.cache_retained >= 1,
+            "host: ret=${stats_host.cache_retained} disc=${stats_host.cache_discarded}",
+        )
+
+        let plug1_out = "$dir/plug1.so"
+        let plug1_cmd = Command.Build {
+            entry: "hot.plug_ver", out: plug1_out.clone(), dev: true,
+            kind: .Dylib, state_type: .Some("hot.State"),
+        }
+        let r_p1 = qv2_run_in_resident(
+            mut daemon, ds_inv(fresh_db.clone(), "main", false, plug1_cmd),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?
+        assert r_p1.code == 0
+        assert std.sys.Fs.exists("$plug1_out.state-abi.json")?
+        assert bp_receipt(fresh_db) is .None
+        let retained_after_p1 = hot_reload_stats(daemon).cache_retained
+
+        ds_put("$root/src/app.blood", app_v2)?
+        let plug2_out = "$dir/plug2.so"
+        let plug2_cmd = Command.Build {
+            entry: "hot.plug_ver", out: plug2_out.clone(), dev: true,
+            kind: .Dylib, state_type: .Some("hot.State"),
+        }
+        let r_p2 = qv2_run_in_resident(
+            mut daemon, ds_inv(fresh_db.clone(), "main", false, plug2_cmd),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?
+        assert r_p2.code == 0
+        assert std.sys.Fs.exists("$plug2_out.state-abi.json")?
+        assert bp_receipt(fresh_db) is .None
+        let sf = hot_reload_stats(daemon)
+        std.test.assert_msg(
+            sf.cache_discarded == 0 && sf.cache_retained > retained_after_p1 && sf.cache_hits >= 1,
+            "p2: ret=${sf.cache_retained} prev=$retained_after_p1 hits=${sf.cache_hits}",
+        )
+
+        // 2. Shared store with a test-bearing `check`: `--dylib --state-type` still routes to
+        // `build/cursor` instead of `selected-build`, keeping zero discards.
+        let shared_db = "$dir/shared-db"
+        let shared_cache = k2_cache_dir(shared_db)
+        let r_chk = qv2_run_in_resident(
+            mut daemon, ds_inv(shared_db.clone(), "main", false, .Check { names: [] }),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?
+        assert r_chk.code == 0
+        let plug3_cmd = Command.Build {
+            entry: "hot.plug_ver", out: "$dir/plug3.so", dev: true,
+            kind: .Dylib, state_type: .Some("hot.State"),
+        }
+        let r_p3 = qv2_run_in_resident(
+            mut daemon, ds_inv(shared_db.clone(), "main", false, plug3_cmd),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?
+        assert r_p3.code == 0
+        assert std.sys.Fs.exists("$shared_cache/build/cursor/HEAD")?
+        assert !(std.sys.Fs.exists("$shared_cache/selected-build") ?? true)
+        ds_put("$root/src/app.blood", app_v3)?
+        let plug4_cmd = Command.Build {
+            entry: "hot.plug_ver", out: "$dir/plug4.so", dev: true,
+            kind: .Dylib, state_type: .Some("hot.State"),
+        }
+        let r_p4 = qv2_run_in_resident(
+            mut daemon, ds_inv(shared_db.clone(), "main", false, plug4_cmd),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?
+        assert r_p4.code == 0
+        let stats_shared = hot_reload_stats(daemon)
+        std.test.assert_msg(
+            stats_shared.cache_discarded == 0,
+            "shared: disc=${stats_shared.cache_discarded}",
+        )
+        assert bp_receipt(shared_db) is .None
+
+        // 3. A pre-existing finished-artifact receipt is neither hit nor clobbered by `HostExport`
+        // or `--state-type` builds sharing the same database.
+        let rec_db = "$dir/receipt-db"
+        let exe_cmd = Command.Build { entry: "hot.main", out: "$dir/plain-exe" }
+        let r_exe = qv2_run_in_resident(
+            mut daemon, ds_inv(rec_db.clone(), "main", false, exe_cmd),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?
+        assert r_exe.code == 0
+        let before_rec = blood_core.packed(bp_receipt(rec_db) ?? fail NotFound {})
+        let host_on_rec = Command.Build {
+            entry: "hot.main", out: "$dir/host-rec", dev: false, kind: .HostExport,
+        }
+        assert qv2_run_in_resident(
+            mut daemon, ds_inv(rec_db.clone(), "main", false, host_on_rec),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?.code == 0
+        let after_rec = blood_core.packed(bp_receipt(rec_db) ?? fail NotFound {})
+        assert after_rec == before_rec
+
+        let dylib_db = "$dir/dylib-receipt-db"
+        let dylib_rec_out = "$dir/plug-rec.so"
+        let dylib_rec_cmd = Command.Build {
+            entry: "hot.plug_ver", out: dylib_rec_out.clone(), dev: false, kind: .Dylib,
+        }
+        assert qv2_run_in_resident(
+            mut daemon, ds_inv(dylib_db.clone(), "main", false, dylib_rec_cmd),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?.code == 0
+        let before_dylib = blood_core.packed(bp_receipt(dylib_db) ?? fail NotFound {})
+        let dylib_state_cmd = Command.Build {
+            entry: "hot.plug_ver", out: dylib_rec_out.clone(), dev: false,
+            kind: .Dylib, state_type: .Some("hot.State"),
+        }
+        assert qv2_run_in_resident(
+            mut daemon, ds_inv(dylib_db.clone(), "main", false, dylib_state_cmd),
+            root, mut QueryStd {}, id, mut prof, keep,
+        )?.code == 0
+        assert std.sys.Fs.exists("$dylib_rec_out.state-abi.json")?
+        let after_dylib = blood_core.packed(bp_receipt(dylib_db) ?? fail NotFound {})
+        assert after_dylib == before_dylib
+    }
+}
