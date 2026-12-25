@@ -1158,3 +1158,60 @@ test "peer_addr rejects non-IPv4 sockets while recv_from_slice decodes IPv6" {
         }
     }
 }
+
+test "port_of and Net.local_port reject AF_UNIX sockets and keep zero when unbound" {
+    if std.os.target() is .Wasm { return }
+    provide { std.os.Libc, std.sys.Net.Live } {
+        if std.os.target() is .Linux | .MacOs {
+            let root = std.os.temp_dir("/tmp", "blood_port_of")?
+            defer { let _ = (try std.os.remove_all(root)).ok() }
+            let listener = std.os.unix_listen(std.path.join(root, "sock"), 4)?
+            defer std.os.close_quiet(move listener)
+            let (ua, ub) = std.os.unix_pair()?
+            defer std.os.close_quiet(move ua)
+            defer std.os.close_quiet(move ub)
+            let os_lst = try { let _ = std.os.port_of(listener)?; 0 } catch {
+                std.os.Errno { code } => code,
+            }
+            let net_lst = try { let _ = std.sys.Net.local_port(listener)?; 0 } catch {
+                std.sys.IoError { kind: .Other { code }, .. } => code,
+                std.sys.IoError { .. } => -1,
+            }
+            let os_pair = try { let _ = std.os.port_of(ua)?; 0 } catch {
+                std.os.Errno { code } => code,
+            }
+            let net_pair = try { let _ = std.sys.Net.local_port(ua)?; 0 } catch {
+                std.sys.IoError { kind: .Other { code }, .. } => code,
+                std.sys.IoError { .. } => -1,
+            }
+            assert os_lst == std.os.EAFNOSUPPORT
+            assert net_lst == std.os.EAFNOSUPPORT
+            assert os_pair == std.os.EAFNOSUPPORT
+            assert net_pair == std.os.EAFNOSUPPORT
+        }
+        let v4 = std.os.from_raw(std.os.socket_of(std.os.SOCK_DGRAM)?)
+        defer std.os.close_quiet(move v4)
+        assert std.os.port_of(v4)? == 0
+        assert std.sys.Net.local_port(v4)? == 0
+        let v4_tcp = std.os.tcp_listen(0x7f00_0001, 0, 4)?
+        defer std.os.close_quiet(move v4_tcp)
+        let bound_port = std.os.port_of(v4_tcp)?
+        assert bound_port > 0
+        assert std.sys.Net.local_port(v4_tcp)? == bound_port
+        let v6_raw = try { std.os.socket_of_v6(std.os.SOCK_DGRAM)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAFNOSUPPORT || code == std.os.EPROTONOSUPPORT {
+                    -1
+                } else {
+                    fail std.os.Errno { code }
+                }
+            },
+        }
+        if v6_raw >= 0 {
+            let v6 = std.os.from_raw(v6_raw)
+            defer std.os.close_quiet(move v6)
+            assert std.os.port_of(v6)? == 0
+            assert std.sys.Net.local_port(v6)? == 0
+        }
+    }
+}
