@@ -1,0 +1,261 @@
+/// End-to-end checks for qualified enum variant constructors and patterns with lowercase,
+/// all-caps, and raw-escaped names.
+namespace blood.check
+
+priv fn variant_case_status(body: str) -> str {
+    let source = "namespace probe\n$body"
+    try {
+        "ok:${check_k2_run([], source, "probe.entry", 200000)?}"
+    } catch {
+        blood.drive.CloseFault.Check { fault } => match fault.why {
+            .Rejected { diags } => {
+                if diags.len() == 0 {
+                    "rej:"
+                } else {
+                    "rej:${blood.code_name(diags[0].code)}"
+                }
+            }
+            .Unsupported { gap } => "unsup:${blood.feature_name(gap.feature)}"
+            .UnknownIntrinsic | .MissingDef | .NeedsCallee | .Malformed | .Cycle => {
+                "fault:${fault.item}"
+            }
+        }
+        blood.drive.CloseFault.Unsupported { gap, .. } => {
+            "unsup:${blood.feature_name(gap.feature)}"
+        }
+        blood.Rejected { diags } => {
+            if diags.len() == 0 { "rej:" } else { "rej:${blood.code_name(diags[0].code)}" }
+        }
+        blood.Unsupported { feature, .. } => "unsup:${blood.feature_name(feature)}"
+        blood.drive.CloseFault.InvalidBir { reason, .. } => "bir:$reason"
+        blood.drive.CloseFault.BodyGap { reason, .. } => "gap:$reason"
+        blood.drive.CloseFault.MissingRuntime => "missing_rt"
+        blood.drive.CloseFault.Malformed { at, .. } => "malformed:$at"
+        blood.drive.CloseFault.ConstEval { what, .. } => "const_eval:$what"
+        blood.drive.CloseFault.SymbolCollision { symbol } => "collision:$symbol"
+        blood.drive.CloseFault.InvalidTarget { target } => "invalid_target:$target"
+        blood.drive.CloseFault.EmptyTests => "empty_tests"
+        blood.eval.Gap { what } => "eval_gap:$what"
+        blood.eval.Trap => "trap"
+        NotFound => "not_found"
+    }
+}
+
+test "qualified lowercase and raw-escaped enum variants construct and match" {
+    let lower_tuple = """
+pub enum MyEnum { foo(u64) }
+pub fn entry() -> u64 {
+    let e = MyEnum.foo(7)
+    match e { MyEnum.foo(x) => x }
+}
+"""
+    assert variant_case_status(lower_tuple) == "ok:7"
+
+    let raw_kw = """
+pub enum E { r#fn(u64), r#_(u64) }
+pub fn entry() -> u64 {
+    let a = E.r#fn(10)
+    let b = E.r#_(20)
+    let va = match a { E.r#fn(x) => x, E.r#_(x) => x }
+    let vb = match b { E.r#fn(x) => x, E.r#_(x) => x }
+    va + vb
+}
+"""
+    assert variant_case_status(raw_kw) == "ok:30"
+
+    let all_caps = """
+pub enum MYENUM { foo { x: u64 }, bar(u64), baz }
+pub fn entry() -> u64 {
+    let a = MYENUM.foo { x: 1 }
+    let b = probe.MYENUM.foo { x: 2 }
+    let c = MYENUM.bar(3)
+    let d = MYENUM.baz
+    let va = match a { MYENUM.foo { x } => x, MYENUM.bar(x) => x, MYENUM.baz => 0 }
+    let vb = match b { probe.MYENUM.foo { x } => x, MYENUM.bar(x) => x, MYENUM.baz => 0 }
+    let vc = match c { MYENUM.foo { x } => x, MYENUM.bar(x) => x, MYENUM.baz => 0 }
+    let vd = match d { MYENUM.foo { x } => x, MYENUM.bar(x) => x, MYENUM.baz => 4 }
+    va + vb + vc + vd
+}
+"""
+    assert variant_case_status(all_caps) == "ok:10"
+
+    let lower_enum = """
+pub enum my_enum { Foo(u64), Bar { x: u64 }, baz }
+pub fn entry() -> u64 {
+    let a = my_enum.Foo(5)
+    let b = my_enum.Bar { x: 6 }
+    let c = probe.my_enum.Bar { x: 7 }
+    let d = my_enum.baz
+    let va = match a { my_enum.Foo(x) => x, my_enum.Bar { x } => x, my_enum.baz => 0 }
+    let vb = match b { my_enum.Foo(x) => x, my_enum.Bar { x } => x, my_enum.baz => 0 }
+    let vc = match c { my_enum.Foo(x) => x, probe.my_enum.Bar { x } => x, my_enum.baz => 0 }
+    let vd = match d { my_enum.Foo(x) => x, my_enum.Bar { x } => x, my_enum.baz => 8 }
+    let my_enum.Foo(le) = my_enum.Foo(9) else { return 0 }
+    va + vb + vc + vd + le
+}
+"""
+    assert variant_case_status(lower_enum) == "ok:35"
+
+    let generic_lower = """
+pub enum Boxed<T> { wrap(T), empty }
+pub fn entry() -> u64 {
+    let a = Boxed.wrap(4u64)
+    let b = Boxed<u64>.wrap(5)
+    let c: Boxed<u64> = Boxed.empty
+    let d: Boxed<u64> = Boxed.wrap(2)
+    let va = match a { Boxed.wrap(x) => x, Boxed.empty => 0 }
+    let vb = match b { Boxed.wrap(x) => x, Boxed.empty => 0 }
+    let vc = match c { Boxed.wrap(x) => x, Boxed.empty => 1 }
+    let vd = match d { Boxed.wrap(x) => x, Boxed.empty => 0 }
+    va + vb + vc + vd
+}
+"""
+    assert variant_case_status(generic_lower) == "ok:12"
+
+    let generic_explicit_u8 = """
+pub enum Boxed<T> { wrap(T), empty }
+fn take(b: Boxed<u8>) -> u64 {
+    match b { Boxed.wrap(x) if x == 4u8 => 4, Boxed.wrap(_) => 1, Boxed.empty => 2 }
+}
+pub fn entry() -> u64 {
+    let a = Boxed<u8>.wrap(5)
+    let va = match a { Boxed.wrap(x) if x == 5u8 => 5, Boxed.wrap(_) => 0, Boxed.empty => 0 }
+    let vb = take(Boxed.wrap(4))
+    let vc = take(Boxed<u8>.empty)
+    va + vb + vc
+}
+"""
+    assert variant_case_status(generic_explicit_u8) == "ok:11"
+
+    let generic_bad_arg = """
+pub enum Boxed<T> { wrap(T) }
+pub fn entry() -> u64 { let _ = Boxed<u8>.wrap(5u64); 0 }
+"""
+    assert variant_case_status(generic_bad_arg) == "rej:type_mismatch"
+
+    let generic_deferred = """
+pub enum Boxed<T> { wrap(T) }
+fn pick(c: bool) -> Boxed<u8> { if c { Boxed.wrap(4) } else { Boxed.wrap(5u8) } }
+pub fn entry() -> u64 {
+    match pick(true) { Boxed.wrap(x) if x == 4u8 => 4, Boxed.wrap(_) => 0 }
+}
+"""
+    assert variant_case_status(generic_deferred) == "ok:4"
+
+    let generic_struct_lower = """
+pub enum box_ed<T> { wrap { value: T } }
+pub fn entry() -> u64 {
+    let a = box_ed<u64>.wrap { value: 9 }
+    match a { box_ed.wrap { value } => value }
+}
+"""
+    assert variant_case_status(generic_struct_lower) == "ok:9"
+
+    let raw_enum = """
+pub enum r#type { r#fn(u64), r#match { x: u64 } }
+pub fn entry() -> u64 {
+    let a = r#type.r#fn(6)
+    let b = probe.r#type.r#match { x: 7 }
+    let va = match a { probe.r#type.r#fn(v) => v, r#type.r#match { x } => x }
+    let vb = match b { r#type.r#fn(v) => v, r#type.r#match { x } => x }
+    va + vb
+}
+"""
+    assert variant_case_status(raw_enum) == "ok:13"
+
+    let qualified_tuple = """
+pub enum my_enum { Foo(u64) }
+pub fn entry() -> u64 {
+    let e = probe.my_enum.Foo(12)
+    match e { probe.my_enum.Foo(x) => x }
+}
+"""
+    assert variant_case_status(qualified_tuple) == "ok:12"
+
+    let self_variant = """
+pub trait Value { fn get(x: Self) -> u64 }
+pub enum my_val { item(u64), box_it { x: u64 } }
+impl Value for my_val {
+    fn get(x: Self) -> u64 {
+        match x { Self.item(v) => v, Self.box_it { x: v } => v }
+    }
+}
+pub fn entry() -> u64 { Value.get(my_val.item(15)) }
+"""
+    assert variant_case_status(self_variant) == "ok:15"
+
+    let const_field = """
+pub struct Pair { pub x: u64 }
+pub const COOL: Pair = Pair { x: 42 }
+pub fn entry() -> u64 { COOL.x }
+"""
+    assert variant_case_status(const_field) == "ok:42"
+
+    let companion_distinct = """
+pub enum E { foo(u64) }
+pub fn E.make(x: u64) -> u64 { x + 100 }
+pub fn entry() -> u64 { E.make(1) }
+"""
+    assert variant_case_status(companion_distinct) == "ok:101"
+
+    let companion_collision = """
+pub enum E { foo(u64) }
+pub fn E.foo(x: u64) -> u64 { x + 100 }
+pub fn entry() -> u64 { E.foo(1) }
+"""
+    assert variant_case_status(companion_collision) == "rej:duplicate_definition"
+
+    let variant_over_trait = """
+pub trait Make { fn make(x: u64) -> Self }
+pub enum E { make(u64) }
+impl Make for E { fn make(x: u64) -> E { .make(x + 99) } }
+pub fn entry() -> u64 { match E.make(5) { E.make(v) => v } }
+"""
+    assert variant_case_status(variant_over_trait) == "ok:5"
+
+    let bad_ctor = """
+pub struct S { pub x: u64 }
+pub const COOL: S = S { x: 1 }
+pub fn entry() -> u64 { let _ = COOL.x { y: 1 }; 0 }
+"""
+    assert variant_case_status(bad_ctor) == "rej:type_mismatch"
+
+    let bad_ctor_qual = """
+pub struct S { pub x: u64 }
+pub const COOL: S = S { x: 1 }
+pub fn entry() -> u64 { let _ = probe.COOL.x { y: 1 }; 0 }
+"""
+    assert variant_case_status(bad_ctor_qual) == "rej:type_mismatch"
+
+    let bad_ctor_struct = """
+pub struct S { pub x: u64 }
+pub fn entry() -> u64 { let _ = S.x { y: 1 }; 0 }
+"""
+    assert variant_case_status(bad_ctor_struct) == "rej:type_mismatch"
+
+    let bad_ctor_update = """
+pub enum MYENUM { foo { x: u64 } }
+pub fn entry() -> u64 {
+    let a = MYENUM.foo { x: 1 }
+    let _ = MYENUM.foo { x: 2, ..a }
+    0
+}
+"""
+    assert variant_case_status(bad_ctor_update) == "rej:not_built_yet"
+
+    let bad_pat_const = """
+pub struct S { pub x: u64 }
+pub const COOL: S = S { x: 1 }
+pub fn entry() -> u64 { match 1u64 { COOL.x => 1, _ => 0 } }
+"""
+    assert variant_case_status(bad_pat_const) == "rej:type_mismatch"
+
+    let bad_pat_deep = """
+pub enum my_enum { Foo(u64) }
+pub fn entry() -> u64 {
+    let e = my_enum.Foo(1)
+    match e { my_enum.Foo.extra => 1, _ => 0 }
+}
+"""
+    assert variant_case_status(bad_pat_deep) == "rej:not_built_yet"
+}
