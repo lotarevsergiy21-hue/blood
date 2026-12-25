@@ -5,6 +5,7 @@ namespace bsqlite
 priv struct Relation {
     pull: Option<ScanSpec> = .None,
     rowids: Vec<i64> = [],
+    rowids_presence: RowidPresence = .Required,
     storage: Vec<ColSpec> = [],
     outer: Option<u64> = .None,
     cols: Vec<ColSpec>,
@@ -457,14 +458,17 @@ priv fn run_bound(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: S
             .Empty(range) => return Outcome { rows: 0, plan: Plan.RowidRange(range), peak_rows: 0 },
             .Point(key) => {
                 rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
+                rel.rowids = [key]
+                rel.rowids_presence = .Optional
                 return Outcome { rows: 0, plan: Plan.RowidSeek(key), peak_rows: 0 }
             }
-            .Rowids { ids: probed_ids, plan, .. } => {
+            .Rowids { ids: probed_ids, plan, presence, .. } => {
                 if probed_ids.len() == 0 {
                     return Outcome { rows: 0, plan, peak_rows: 0 }
                 }
                 rel.pull = .Some(ScanSpec { root: t.root, table, index: .None })
                 rel.rowids = move probed_ids
+                rel.rowids_presence = presence
                 return Outcome { rows: 0, plan, peak_rows: 0 }
             }
             .Fallback(_) => {
@@ -497,7 +501,12 @@ priv fn try_fast_agg(mut p: Pager, q: Query, t: TableRef, mode: Run, hash_key: s
 priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Scope, ids: [u64], index: Option<IndexPlan>, mode: Run, mut rel: Relation, mut out: Output) -> Outcome needs { std.sys.Fs } fails { Error } {
     // A plain numeric ORDER BY with a bounded LIMIT compares unboxed keys and
     // materializes only the winners; any shape it cannot prove falls through.
-    if p.fast_paths && !q.defer_key_err && index is .None && t.root != 0 && !t.without_rowid {
+    let may_fast_scan = q.has_agg || (q.order.len() > 0 && q.limit is .Some)
+    let use_disj = may_fast_scan && p.fast_paths && !q.defer_key_err &&
+        index is .None && t.root != 0 && !t.without_rowid && q.filter is .Some &&
+        has_disjunctive_plan(s, q, t, probe_budget(p))
+    if p.fast_paths && !q.defer_key_err && index is .None && !use_disj &&
+        t.root != 0 && !t.without_rowid {
         if fast_topk(mut p, q, t, mode, mut rel, mut out)? is .Some(done) { return done }
         // Aggregation may accelerate a table walk (or a table-walk fallback after
         // an unforced index probe exhausts `probe_budget`), never override an index.
@@ -507,7 +516,28 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
     }
     let acc: Acc = accumulator_with_key(q, mode.header, env.hash_key)
-    let plan: Plan = if t.without_rowid && index is .Some(ix) {
+    let wr_disj: Option<DisjunctiveIndex> = if t.without_rowid && q.filter is .Some {
+        let forced = q.sources.len() > 0 && q.sources[0].hint is .Force
+        let cap = if forced { MAX_INDEX_IDS } else { probe_budget(p) }
+        choose_disjunctive_index(s, q, t, index, cap, .UniqueLiteralClass)
+    } else { .None }
+    let plan: Plan = if t.without_rowid && wr_disj is .Some(disj) {
+        if disj.values.len() == 0 {
+            Plan.IndexEq
+        } else {
+            // `disjunctive_subplan` sets `all_stripped: false`, so `trim_index_order`
+            // never truncates an ordered query early, and `scan_secondary` never falls
+            // back to a full clustered scan.
+            let reported: Plan = .IndexEq
+            for i in 0..disj.values.len() {
+                if acc.stopped { break }
+                let sub = disjunctive_subplan(disj, i)
+                let got = scan_secondary(mut p, q, t, s, sub, mut acc, mut out)?
+                if i == 0 { reported = got }
+            }
+            reported
+        }
+    } else if t.without_rowid && index is .Some(ix) {
         scan_secondary(mut p, q, t, s, ix, mut acc, mut out)?
     } else if t.without_rowid {
         let trimmed_primary = false
@@ -530,7 +560,7 @@ priv fn run_plan(mut p: Pager, mut q: Query, t: TableRef, s: Schema, mut env: Sc
         }
         Plan.PrimaryIndex
     } else if t.root != 0 {
-        if p.fast_paths && !q.defer_key_err && q.has_agg && index is .Some {
+        if p.fast_paths && !q.defer_key_err && q.has_agg && (index is .Some || use_disj) {
             match scan_physical_probe(mut p, q, t, s, index, mut acc, mut out)? {
                 .Done(done) => done,
                 .Fallback(range) => {

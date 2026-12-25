@@ -1,0 +1,348 @@
+namespace bsqlite
+
+priv fn in_or_text(s: str) -> OwnedVal {
+    let raw: [u8] = s
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len())
+    for ch in raw { bytes.push(ch) }
+    .Text(move bytes)
+}
+
+priv fn in_or_ids(rs: RowSet) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..rs.rows.len() {
+        if i > 0 { out.push_str(",") }
+        match rs.rows[i].vals[0] {
+            .Null => out.push_str("NULL"),
+            .Int(v) => out.push_str("$v"),
+            .Real(v) => out.push_str("$v"),
+            .Text(b) => out.push_bytes(b.view_of()),
+            .Blob(b) => out.push_str("blob:${b.len()}"),
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn in_or_loaded_pages(db: Database) -> u64 {
+    let count: u64 = 0
+    for frame in db.session.pager.pool.frames {
+        if frame is .Some { count += 1 }
+    }
+    count
+}
+
+priv fn in_or_assert_matches_scan(
+    mut db: Database, pred: str, scan_pred: str,
+) needs { std.sys.Fs } fails { Error } {
+    let indexed = db.query("SELECT id FROM t WHERE $pred ORDER BY id")?
+    let plain = db.query("SELECT id FROM t NOT INDEXED WHERE $scan_pred ORDER BY id")?
+    assert plain.outcome.plan is .TableScan
+    assert in_or_ids(indexed) == in_or_ids(plain)
+}
+
+test "rowid and secondary index IN and OR pick seeks instead of full table scans" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/in_or_pages.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size = 1024;")?
+            let ddl = """
+                CREATE TABLE t (id INTEGER PRIMARY KEY, tag INTEGER, body TEXT);
+                CREATE INDEX by_tag ON t (tag);
+                """
+            let _ = db.exec(ddl)?
+            let body = in_or_text("payload-0123456789abcdef0123456789abcdef0123456789")
+            let _ = db.exec("BEGIN")?
+            for i in 1i64..2001 {
+                let _ = db.exec_params(
+                    "INSERT INTO t VALUES (?, ?, ?)",
+                    [.Int(i), .Int(i * 10), body.clone()],
+                )?
+            }
+            let _ = db.exec("COMMIT")?
+        }
+        // 2,000 rows x ~60 bytes span ~150+ table pages on 1 KB pages.
+        for sql in [
+            "SELECT id, body FROM t WHERE id IN (77)",
+            "SELECT id, body FROM t WHERE id IN (5, 77)",
+            "SELECT id, body FROM t WHERE id = 5 OR id = 77",
+            "SELECT id, body FROM t WHERE id = 5 OR id IN (77, 999)",
+            "SELECT id, body FROM t WHERE tag IN (770)",
+            "SELECT id, body FROM t WHERE tag IN (50, 770)",
+            "SELECT id, body FROM t WHERE tag = 50 OR tag = 770",
+            "SELECT COUNT(*) FROM t WHERE id IN (5, 77)",
+            "SELECT COUNT(*) FROM t WHERE tag IN (50, 770)",
+        ] {
+            let rd = Database.open("/in_or_pages.db")?
+            defer Database.close(move rd)
+            let rs = rd.query(sql)?
+            let loaded = in_or_loaded_pages(rd)
+            assert rd.session.pager.pool.ceiling.to_u64() >= 400
+            assert !(rs.outcome.plan is .TableScan)
+            assert loaded < 40
+        }
+        let db = Database.open("/in_or_pages.db")?
+        defer Database.close(move db)
+        let r1 = db.query("SELECT id FROM t WHERE id IN (77)")?
+        assert r1.outcome.plan is .RowidSeek(k1) && k1 == 77
+        assert in_or_ids(r1) == "77"
+        let r2 = db.query("SELECT id FROM t WHERE id IN (77, 5, 99999) ORDER BY id")?
+        assert r2.outcome.plan is .RowidSeek
+        assert in_or_ids(r2) == "5,77"
+        let r3 = db.query("SELECT id FROM t WHERE id = 77 OR id = 5 ORDER BY id DESC")?
+        assert r3.outcome.plan is .RowidSeek
+        assert in_or_ids(r3) == "77,5"
+        let r4 = db.query("SELECT id FROM t WHERE tag IN (50, 770) ORDER BY id")?
+        assert r4.outcome.plan is .IndexEq
+        assert in_or_ids(r4) == "5,77"
+        let r5 = db.query("SELECT id FROM t WHERE tag = 50 OR tag = 770 ORDER BY id")?
+        assert r5.outcome.plan is .IndexEq
+        assert in_or_ids(r5) == "5,77"
+        let r6 = db.query("SELECT COUNT(*) FROM t WHERE id IN (5, 77)")?
+        assert r6.outcome.plan is .RowidSeek
+        assert in_or_ids(r6) == "2"
+        let r7 = db.query("SELECT id FROM t WHERE id IN (5, 77) AND id > 10")?
+        assert r7.outcome.plan is .RowidSeek(k7) && k7 == 77
+        assert in_or_ids(r7) == "77"
+        let r8 = db.query("SELECT id FROM t WHERE id IN ()")?
+        assert r8.outcome.plan is .RowidRange
+        assert r8.rows.len() == 0
+        let r9 = db.query("SELECT id FROM t WHERE tag IN ()")?
+        assert r9.outcome.plan is .RowidRange
+        assert r9.rows.len() == 0
+        let r10 = db.query_params(
+            "SELECT id FROM t WHERE id IN (?, ?) ORDER BY id",
+            [.Int(77), .Int(5)],
+        )?
+        assert r10.outcome.plan is .RowidSeek
+        assert in_or_ids(r10) == "5,77"
+    }
+}
+
+test "IN and OR deduplicate rows and preserve NULL, NOT IN, affinity, and collation parity" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/in_or_parity.db", "")?
+        defer Database.close(move db)
+        let ddl = """
+            CREATE TABLE t (
+                id INTEGER PRIMARY KEY,
+                tag INTEGER,
+                x TEXT COLLATE NOCASE,
+                y TEXT,
+                b BLOB,
+                n NUMERIC,
+                r REAL
+            );
+            CREATE INDEX ix_tag ON t (tag);
+            CREATE INDEX ix_tag_desc ON t (tag DESC);
+            CREATE INDEX ix_x ON t (x);
+            CREATE INDEX ix_y ON t (y);
+            CREATE INDEX ix_b ON t (b);
+            CREATE INDEX ix_n ON t (n);
+            CREATE INDEX ix_r ON t (r);
+            INSERT INTO t VALUES (-9223372036854775808, 30, 'min', 'm', X'00', 0, 0.0);
+            INSERT INTO t VALUES (-5, -1, 'b', '01', X'', '5.5', -0.0);
+            INSERT INTO t VALUES (1, 10, 'A', '1', X'01', '5', 1.0);
+            INSERT INTO t VALUES (2, 20, 'a', '1.0', X'02', 5, 2.5);
+            INSERT INTO t VALUES (3, 10, '5', '5', X'35', 5.0, 3.0);
+            INSERT INTO t VALUES (4, NULL, NULL, NULL, NULL, 'abc', NULL);
+            INSERT INTO t VALUES (9223372036854775807, 40, 'max', 'M', X'ff', 1, 1.0);
+            """
+        let _ = db.exec(ddl)?
+
+        // Duplicates, NULLs, mixed literals, and i64::MIN/MAX boundaries on rowid.
+        let r_mix = db.query(
+            """
+                SELECT id FROM t
+                WHERE id IN ('1', 2.0, 2.5, 'abc', X'01', NULL, -5, 1, 1)
+                ORDER BY id
+                """,
+        )?
+        assert r_mix.outcome.plan is .RowidSeek
+        assert in_or_ids(r_mix) == "-5,1,2"
+        in_or_assert_matches_scan(
+            mut db,
+            "id = '1' OR id = 2.0 OR id = 1 OR id = NULL",
+            "+id = 1 OR +id = 2.0 OR +id = NULL",
+        )?
+        in_or_assert_matches_scan(
+            mut db,
+            "id IN (1, 2, 3) AND id IN (2, 3, 4)",
+            "+id IN (1, 2, 3) AND +id IN (2, 3, 4)",
+        )?
+        in_or_assert_matches_scan(
+            mut db,
+            "id IN (1, 2) AND id IN (3, 4)",
+            "+id IN (1, 2) AND +id IN (3, 4)",
+        )?
+        in_or_assert_matches_scan(
+            mut db,
+            "id = -9223372036854775808 OR id = 9223372036854775808.0",
+            "+id = -9223372036854775808 OR +id = 9223372036854775808.0",
+        )?
+        in_or_assert_matches_scan(
+            mut db,
+            "id IN (-9223372036854775808, 9223372036854775807, -9223372036854775808)",
+            "+id IN (-9223372036854775808, 9223372036854775807)",
+        )?
+        assert db.query("SELECT id FROM t WHERE id IN (NULL, 'abc', 1.5)")?.rows.len() == 0
+        assert db.query("SELECT id FROM t WHERE id NOT IN (1, NULL)")?.rows.len() == 0
+        assert db.query("SELECT id FROM t WHERE id NOT IN ()")?.rows.len() == 7
+
+        // Secondary index parity vs verified NOT INDEXED TableScan.
+        for pred in [
+            "tag IN (10, 10, 20, NULL)",
+            "tag = 10 OR tag = 10 OR tag = 20 OR tag = NULL",
+            "tag IN (NULL)",
+            "tag NOT IN (10, NULL)",
+            "tag IN ()",
+            "x IN ('A' COLLATE BINARY)",
+            "x IN ('A' COLLATE BINARY, 'Z')",
+            "x IN ('A', 'a', 'A')",
+            "x = 'A' COLLATE BINARY",
+            "x = 'A' COLLATE BINARY OR x = 'B'",
+            "x COLLATE BINARY IN ('A')",
+            "x IN (5)",
+            "y IN (1, 1.0)",
+            "y IN (1, '1', 1.0, '01')",
+            "y IN (5)",
+            "b IN (5, '5', X'35')",
+            "n IN ('5', 5.0, '5.5', 'abc', 5)",
+            "r IN (0, 0.0, -0.0, 1, '2.5')",
+            "id = 1 OR tag = 20",
+            "tag = 10 OR tag IS NULL",
+        ] {
+            in_or_assert_matches_scan(mut db, pred, pred)?
+        }
+
+        // Exact check that NOCASE IN ignores RHS COLLATE BINARY and matches both A and a.
+        let nc = db.query("SELECT id FROM t WHERE x IN ('A' COLLATE BINARY) ORDER BY id")?
+        assert nc.outcome.plan is .IndexEq
+        assert in_or_ids(nc) == "1,2"
+        let bin_or = db.query(
+            "SELECT id FROM t WHERE x = 'A' COLLATE BINARY OR x = 'b' ORDER BY id",
+        )?
+        assert in_or_ids(bin_or) == "-5,1"
+        // DESC index and NOT INDEXED hint.
+        let desc = db.query(
+            "SELECT id FROM t INDEXED BY ix_tag_desc WHERE tag IN (10, 20) ORDER BY id",
+        )?
+        assert desc.outcome.plan is .IndexEq
+        assert in_or_ids(desc) == "1,2,3"
+        let noix = db.query("SELECT id FROM t NOT INDEXED WHERE tag IN (10, 20) ORDER BY id")?
+        assert noix.outcome.plan is .TableScan
+        assert in_or_ids(noix) == "1,2,3"
+    }
+}
+
+test "IN and OR support composite, partial, and WITHOUT ROWID indexes and erroring filters" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/in_or_adv.db", "")?
+        defer Database.close(move db)
+        let ddl = """
+            CREATE TABLE c (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, v INTEGER);
+            CREATE INDEX ix_ab ON c (a, b);
+            CREATE INDEX ix_a_pos ON c (a) WHERE v > 0;
+            INSERT INTO c VALUES (1, 1, 10, -9223372036854775808);
+            INSERT INTO c VALUES (2, 1, 20, 5);
+            INSERT INTO c VALUES (3, 1, 30, 5);
+            INSERT INTO c VALUES (4, 2, 20, 5);
+            INSERT INTO c VALUES (5, 2, 10, -1);
+            CREATE TABLE wr (
+                k TEXT COLLATE NOCASE PRIMARY KEY,
+                g INTEGER,
+                v TEXT
+            ) WITHOUT ROWID;
+            CREATE INDEX ix_wr_g ON wr (g);
+            INSERT INTO wr VALUES ('alpha', 1, 'v1');
+            INSERT INTO wr VALUES ('beta', 2, 'v2');
+            INSERT INTO wr VALUES ('gamma', 1, 'v3');
+            """
+        let _ = db.exec(ddl)?
+
+        // Composite prefix equality + IN, and IN + trailing equality.
+        let c1 = db.query("SELECT id FROM c WHERE a = 1 AND b IN (20, 30) ORDER BY id")?
+        assert c1.outcome.plan is .IndexEq
+        assert in_or_ids(c1) == "2,3"
+        let c2 = db.query("SELECT id FROM c WHERE a IN (1, 2) AND b = 20 ORDER BY id")?
+        assert c2.outcome.plan is .IndexEq
+        assert in_or_ids(c2) == "2,4"
+        // Row-dependent error on row 1 is not triggered when rowid IN skips row 1.
+        let c_err_skip = db.query("SELECT id FROM c WHERE abs(v) > 0 AND id IN (2, 3) ORDER BY id")?
+        assert in_or_ids(c_err_skip) == "2,3"
+        // Partial index: forced with implied predicate succeeds; without predicate fails.
+        let cp = db.query(
+            "SELECT id FROM c INDEXED BY ix_a_pos WHERE v > 0 AND a IN (1, 2) ORDER BY id",
+        )?
+        assert cp.outcome.plan is .IndexEq
+        assert in_or_ids(cp) == "2,3,4"
+        assert (try db.query("SELECT id FROM c INDEXED BY ix_a_pos WHERE a IN (1, 2)"))
+            is .Err(.Unsupported)
+        // Unique index vs rowid IN: multi-rowid respects unique index.
+        let _ = db.exec("CREATE UNIQUE INDEX ix_c_ab_u ON c (a, b);")?
+        let cu = db.query("SELECT id FROM c WHERE a = 1 AND b = 20 AND id IN (2, 3, 4)")?
+        assert cu.outcome.plan is .IndexEq
+        assert in_or_ids(cu) == "2"
+
+        // WITHOUT ROWID clustered PK, secondary index, ORDER BY LIMIT, and dedup.
+        let w1 = db.query("SELECT k FROM wr WHERE k IN ('ALPHA', 'alpha', 'gamma') ORDER BY k")?
+        assert w1.outcome.plan is .IndexEq
+        assert in_or_ids(w1) == "alpha,gamma"
+        let w_ord = db.query(
+            "SELECT k FROM wr WHERE k IN ('gamma', 'alpha', 'beta') ORDER BY k LIMIT 1 OFFSET 1",
+        )?
+        assert w_ord.outcome.plan is .IndexEq
+        assert in_or_ids(w_ord) == "beta"
+        let w_lim = db.query("SELECT k FROM wr WHERE k IN ('gamma', 'alpha') LIMIT 1")?
+        assert w_lim.rows.len() == 1
+        let w2 = db.query("SELECT k FROM wr WHERE k = 'beta' OR k = 'BETA'")?
+        assert w2.outcome.plan is .IndexEq
+        assert in_or_ids(w2) == "beta"
+        let w3 = db.query("SELECT k FROM wr WHERE k IN ()")?
+        assert w3.outcome.plan is .IndexEq
+        assert w3.rows.len() == 0
+        let w4 = db.query("SELECT k FROM wr WHERE g IN (1, 1) ORDER BY k")?
+        assert w4.outcome.plan is .IndexEq
+        assert in_or_ids(w4) == "alpha,gamma"
+        // Text literals against a numeric WITHOUT ROWID column fall back without duplicates.
+        let w_num_txt = db.query("SELECT k FROM wr WHERE g IN ('1', '01', '1.0') ORDER BY k")?
+        assert in_or_ids(w_num_txt) == "alpha,gamma"
+        // Mixed literal classes on WITHOUT ROWID fall back safely without duplicates.
+        let _ = db.exec("INSERT INTO wr VALUES ('1', 9, 'one');")?
+        let w5 = db.query("SELECT k FROM wr WHERE k IN (1, '1')")?
+        assert in_or_ids(w5) == "1"
+    }
+}
+
+test "prepared statement with row_order and missing rowid IN keys does not fail corrupt" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/in_or_stmt.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec(
+            "CREATE TABLE s (id INTEGER PRIMARY KEY, a INTEGER); CREATE INDEX ix_sa ON s (a);",
+        )?
+        let _ = db.exec("INSERT INTO s VALUES (1, 7), (5, 7), (9, 7);")?
+        let st = db.prepare("SELECT id FROM s WHERE a = 7 AND id IN (5, 999) ORDER BY rowid")?
+        let got: Vec<i64> = []
+        let run = try {
+            while st.step(mut db)? == .Row {
+                got.push(test_integer(st, 0)?)
+            }
+        }
+        checked_finish(move st, mut db)?
+        if run is .Err(e) { fail e }
+        assert got.len() == 1
+        assert got[0] == 5
+
+        let st_one = db.prepare("SELECT id FROM s WHERE a = 7 AND id IN (5, NULL) ORDER BY rowid")?
+        let got_one: Vec<i64> = []
+        let run_one = try {
+            while st_one.step(mut db)? == .Row {
+                got_one.push(test_integer(st_one, 0)?)
+            }
+        }
+        checked_finish(move st_one, mut db)?
+        if run_one is .Err(e) { fail e }
+        assert got_one.len() == 1
+        assert got_one[0] == 5
+    }
+}

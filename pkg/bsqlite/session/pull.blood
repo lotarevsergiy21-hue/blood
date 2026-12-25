@@ -45,6 +45,7 @@ priv struct ReadCursor {
     priv tmp: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv rows: Vec<OutRow> = [],
     priv rowids: Vec<i64> = [],
+    priv rowids_presence: RowidPresence = .Required,
     priv order_rows: OrderRows = OrderRows {},
     priv skip: u64 = 0,
     priv remaining: u64 = std.u64.MAX,
@@ -146,6 +147,7 @@ priv fn strip_cursor_index_eq(schema: Schema, src: ScanSpec, cols: [ColSpec], ix
 priv fn read_cursor(p: Pager, schema: Schema, move q: Query, move rel: Relation) -> PendingRead fails { Error } {
     let src = rel.pull ?? ScanSpec { root: 0, index: .None, table: .None }
     let c = empty_cursor(src)
+    c.rowids_presence = rel.rowids_presence
     if rel.pull is .None {
         if rel.ordered.pos < rel.ordered.end {
             c.order_rows = move rel.ordered

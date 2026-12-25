@@ -648,3 +648,565 @@ priv fn same_lit_exact(lits: [u8], a: Val, b: Val) -> bool {
         _ => false,
     }
 }
+
+/// How duplicate keys across disjunctive index probes are eliminated.
+@derive(Copy, Eq)
+priv enum KeyDedup {
+    /// Rowid-backed probes deduplicate matching rowids after merging.
+    RowidPost,
+    /// `WITHOUT ROWID` probes have no rowid, so probe keys must stay within one
+    /// literal storage class and be deduplicated before scanning.
+    UniqueLiteralClass,
+}
+
+@derive(Copy)
+priv enum IndexShape {
+    Secondary,
+    UniqueSecondary,
+    Clustered,
+}
+
+priv enum ColInOr {
+    Empty,
+    Values(Vec<Val>),
+}
+
+/// Candidate index plan for a single `IN (...)` or same-column `OR` equality
+/// conjunct at `in_slot` within `spec` (with optional fixed equality prefix
+/// before `in_slot` and optional trailing equality/range terms after it).
+priv struct DisjunctiveIndex {
+    priv tail: IndexTail,
+    priv root: u32,
+    priv arity: u64,
+    priv spec: CompositeSpec,
+    priv in_slot: u64,
+    priv values: Vec<Val>,
+    priv score: u64,
+}
+
+/// Build the per-value `IndexPlan` for `disj.values[i]` with `all_stripped`
+/// and `unique_eq` disabled so `trim_index_order` never truncates early across
+/// an unsorted `IN`/`OR` value list.
+priv fn disjunctive_subplan(disj: DisjunctiveIndex, i: u64) -> IndexPlan {
+    let spec = disj.spec
+    spec.eq_vals[disj.in_slot] = .Lit(disj.values[i])
+    IndexPlan {
+        tail: disj.tail, root: disj.root, unique_eq: false, arity: disj.arity,
+        access: pack_access(spec), all_stripped: false,
+    }
+}
+
+priv fn sort_dedup_i64(mut ids: Vec<i64>) {
+    let n = ids.len()
+    if n <= 1 { return }
+    let sorted = ids.slice_mut(0, n)
+    sorted.sort_i64()
+    let write: u64 = 1
+    for read in 1..n {
+        if ids[read] != ids[write - 1] {
+            if write != read { ids[write] = ids[read] }
+            write += 1
+        }
+    }
+    ids.truncate(write)
+}
+
+priv fn intersect_sorted_i64(a: [i64], b: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            i += 1
+        } else if a[i] > b[j] {
+            j += 1
+        } else {
+            out.push(a[i])
+            i += 1
+            j += 1
+        }
+    }
+    out
+}
+
+priv fn push_rowid_val(lits: [u8], v: Val, max_keys: u64, mut out: Vec<i64>) -> bool {
+    let .Some(b) = lit_bound(v, lits) else { return false }
+    if bound_seek(b) is .Some(rid) {
+        if out.len() >= max_keys { return false }
+        out.push(rid)
+    }
+    true
+}
+
+priv fn push_rowid_lit(q: Query, e: ExprId, max_keys: u64, mut out: Vec<i64>) -> bool {
+    let idx = e.raw.to_u64()
+    if idx >= q.exprs.len() || idx >= q.facts.len() { return false }
+    if !(q.facts[idx].aff is .None) { return false }
+    let .Lit(v) = q.exprs[idx].kind else { return false }
+    push_rowid_val(q.lits.view_of(), v, max_keys, mut out)
+}
+
+priv fn collect_rowid_in(
+    q: Query, t: TableRef, il: InList, max_keys: u64, mut out: Vec<i64>,
+) -> bool {
+    if il.negated || !is_rowid_expr(q, t, il.operand) { return false }
+    let base = il.first.to_u64()
+    let count = il.count.to_u64()
+    if count == 0 { return true }
+    if count > max_keys || base > q.args.len() || count > q.args.len() - base { return false }
+    for i in 0..count {
+        if !push_rowid_lit(q, q.args[base + i], max_keys, mut out) { return false }
+    }
+    true
+}
+
+priv fn collect_rowid_or(
+    q: Query, t: TableRef, e: ExprId, depth: u32, max_keys: u64, mut out: Vec<i64>,
+) -> bool {
+    let idx = e.raw.to_u64()
+    if depth >= MAX_EXPR_DEPTH || idx >= q.exprs.len() || idx >= q.facts.len() { return false }
+    let kind = q.exprs[idx].kind
+    if kind is .Or(a, b) {
+        return collect_rowid_or(q, t, a, depth + 1, max_keys, mut out) &&
+            collect_rowid_or(q, t, b, depth + 1, max_keys, mut out)
+    }
+    if kind is .InList(il) {
+        return collect_rowid_in(q, t, il, max_keys, mut out)
+    }
+    if kind is .CmpCol(x) {
+        if x.op != CMP_EQ || !is_rowid_col(t, x.col) || !(x.aff is .Integer) { return false }
+        return push_rowid_val(q.lits.view_of(), x.lit, max_keys, mut out)
+    }
+    if kind is .Bin(bn) && bn.op == CMP_EQ {
+        if is_rowid_expr(q, t, bn.lhs) {
+            return push_rowid_lit(q, bn.rhs, max_keys, mut out)
+        }
+        if is_rowid_expr(q, t, bn.rhs) {
+            return push_rowid_lit(q, bn.lhs, max_keys, mut out)
+        }
+    }
+    false
+}
+
+priv fn extract_rowid_conjunct(
+    q: Query, t: TableRef, e: ExprId, range: RowRange, max_keys: u64,
+) -> Option<Vec<i64>> {
+    let idx = e.raw.to_u64()
+    if idx >= q.exprs.len() || idx >= q.facts.len() { return .None }
+    let raw: Vec<i64> = []
+    let ok = match q.exprs[idx].kind {
+        .InList(il) => collect_rowid_in(q, t, il, max_keys, mut raw),
+        .Or(a, b) => collect_rowid_or(q, t, a, 1, max_keys, mut raw) &&
+            collect_rowid_or(q, t, b, 1, max_keys, mut raw),
+        .Lit | .Extension | .Col | .Rowid | .Star | .Neg | .Not | .Bin | .CmpCol | .And |
+            .IsNull | .SetTest | .Between | .Like | .Alias | .Truth | .Positive | .Agg |
+            .Win | .Call | .Name => false,
+    }
+    if !ok { return .None }
+    let keep: u64 = 0
+    for i in 0..raw.len() {
+        let rid = raw[i]
+        if rid >= range.lo && rid <= range.hi {
+            if keep != i { raw[keep] = rid }
+            keep += 1
+        }
+    }
+    raw.truncate(keep)
+    sort_dedup_i64(mut raw)
+    .Some(move raw)
+}
+
+priv fn walk_rowid_in_or(
+    q: Query, t: TableRef, e: ExprId, range: RowRange, max_keys: u64, depth: u32,
+    mut best: Option<Vec<i64>>,
+) {
+    let idx = e.raw.to_u64()
+    if depth >= MAX_EXPR_DEPTH || idx >= q.exprs.len() { return }
+    if q.exprs[idx].kind is .And(a, b) {
+        walk_rowid_in_or(q, t, a, range, max_keys, depth + 1, mut best)
+        if best is .Some(cur) {
+            if cur.len() == 0 { return }
+        }
+        walk_rowid_in_or(q, t, b, range, max_keys, depth + 1, mut best)
+        return
+    }
+    let .Some(cand) = extract_rowid_conjunct(q, t, e, range, max_keys) else { return }
+    if best is .Some(prev) {
+        best = .Some(intersect_sorted_i64(prev.view_of(), cand.view_of()))
+    } else {
+        best = .Some(move cand)
+    }
+}
+
+/// Extract a sorted, deduplicated list of candidate rowids from `IN (...)` and
+/// same-column `OR` equality conjuncts, intersected with `range`. Returns
+/// `.Some([])` when a conjunct proves no rowid can match, or `.None` when no
+/// bounded rowid-list conjunct exists.
+priv fn extract_rowid_in_or(
+    q: Query, t: TableRef, e: ExprId, range: RowRange, max_keys: u64,
+) -> Option<Vec<i64>> {
+    if t.without_rowid || max_keys == 0 { return .None }
+    let best: Option<Vec<i64>> = .None
+    walk_rowid_in_or(q, t, e, range, max_keys, 0, mut best)
+    best
+}
+
+priv fn is_matching_key_col(q: Query, t: TableRef, key: IndexKey, e: ExprId) -> bool {
+    let idx = e.raw.to_u64()
+    if idx >= q.exprs.len() || idx >= q.facts.len() { return false }
+    match q.exprs[idx].kind {
+        .Col(ci) => ci == key.column,
+        .Rowid => is_rowid_col(t, key.column),
+        .Lit | .Extension | .Star | .Neg | .Not | .Bin | .CmpCol | .And | .Or | .IsNull |
+            .InList | .SetTest | .Between | .Like | .Alias | .Truth | .Positive | .Agg |
+            .Win | .Call | .Name => false,
+    }
+}
+
+priv fn val_lit_tag(v: Val) -> u8 {
+    match v {
+        .Int => 1u8,
+        .Real => 2u8,
+        .LitText => 3u8,
+        .LitBlob => 4u8,
+        .Null | .Text | .Blob | .AggText | .AggBlob | .JsonText => 0u8,
+    }
+}
+
+priv fn push_col_lit_val(lits: [u8], v: Val, max_keys: u64, mut out: Vec<Val>) -> bool {
+    match v {
+        .Null => return true,
+        .Int => (),
+        .Real(f) => if std.f64.is_nan(f) { return true },
+        .LitText { off, len } | .LitBlob { off, len } => {
+            let o = off.to_u64()
+            let l = len.to_u64()
+            if o > lits.len() || l > lits.len() - o { return false }
+        }
+        .Text | .Blob | .AggText | .AggBlob | .JsonText => return false,
+    }
+    if out.len() <= 64 {
+        for prev in out {
+            if same_lit_exact(lits, prev, v) { return true }
+        }
+    }
+    if out.len() >= max_keys { return false }
+    out.push(v)
+    true
+}
+
+priv fn push_col_lit_expr(q: Query, e: ExprId, max_keys: u64, mut out: Vec<Val>) -> bool {
+    let idx = e.raw.to_u64()
+    if idx >= q.exprs.len() || idx >= q.facts.len() { return false }
+    if !(q.facts[idx].aff is .None) { return false }
+    let .Lit(v) = q.exprs[idx].kind else { return false }
+    push_col_lit_val(q.lits.view_of(), v, max_keys, mut out)
+}
+
+priv fn collect_col_in(
+    q: Query, t: TableRef, key: IndexKey, aff: Affinity, il: InList,
+    max_keys: u64, mut out: Vec<Val>,
+) -> bool {
+    if il.negated || !is_matching_key_col(q, t, key, il.operand) { return false }
+    // `IN` compares strictly under the left-hand operand's affinity and collation
+    // (ignoring collations attached to right-hand list items), matching `eval_in`.
+    if q.facts[il.operand.raw].aff != aff || expr_coll(q, il.operand) != key.coll {
+        return false
+    }
+    let base = il.first.to_u64()
+    let count = il.count.to_u64()
+    if count == 0 { return true }
+    if count > max_keys || base > q.args.len() || count > q.args.len() - base { return false }
+    for i in 0..count {
+        if !push_col_lit_expr(q, q.args[base + i], max_keys, mut out) { return false }
+    }
+    true
+}
+
+priv fn collect_col_or(
+    q: Query, t: TableRef, key: IndexKey, aff: Affinity, e: ExprId,
+    depth: u32, max_keys: u64, mut out: Vec<Val>,
+) -> bool {
+    let idx = e.raw.to_u64()
+    if depth >= MAX_EXPR_DEPTH || idx >= q.exprs.len() || idx >= q.facts.len() { return false }
+    let kind = q.exprs[idx].kind
+    if kind is .Or(a, b) {
+        return collect_col_or(q, t, key, aff, a, depth + 1, max_keys, mut out) &&
+            collect_col_or(q, t, key, aff, b, depth + 1, max_keys, mut out)
+    }
+    if kind is .InList(il) {
+        return collect_col_in(q, t, key, aff, il, max_keys, mut out)
+    }
+    if kind is .CmpCol(x) {
+        if x.op != CMP_EQ || x.col != key.column || x.coll != key.coll || x.aff != aff {
+            return false
+        }
+        return push_col_lit_val(q.lits.view_of(), x.lit, max_keys, mut out)
+    }
+    if kind is .Bin(bn) && bn.op == CMP_EQ {
+        if comparison_coll(q, bn.lhs, bn.rhs) != key.coll { return false }
+        if is_matching_key_col(q, t, key, bn.lhs) && q.facts[bn.lhs.raw].aff == aff {
+            return push_col_lit_expr(q, bn.rhs, max_keys, mut out)
+        }
+        if is_matching_key_col(q, t, key, bn.rhs) && q.facts[bn.rhs.raw].aff == aff {
+            return push_col_lit_expr(q, bn.lhs, max_keys, mut out)
+        }
+    }
+    false
+}
+
+/// Deduplicate `vals` before scanning a `WITHOUT ROWID` index. Rejects
+/// cross-class literals, non-text literals under `TEXT` affinity, and text
+/// literals under numeric affinity so two distinct literal spellings (such as
+/// `'1'` and `'01'`) can never match the same row twice.
+priv fn dedup_unique_literal_class(
+    lits: [u8], aff: Affinity, coll: Collation, mut vals: Vec<Val>,
+) -> bool {
+    let n = vals.len()
+    if n <= 1 { return true }
+    if n > 256 { return false }
+    let tag0 = val_lit_tag(vals[0])
+    if tag0 == 0u8 { return false }
+    if aff is .Text && tag0 != 3u8 { return false }
+    if numeric_affinity(aff) && tag0 == 3u8 { return false }
+    let buf = Buf { row: b"", lits, agg: b"" }
+    let write: u64 = 1
+    for i in 1..n {
+        let v = vals[i]
+        if val_lit_tag(v) != tag0 { return false }
+        let dup = for j in 0..write {
+            if compare(vals[j], .None, v, .None, coll, buf) is .Some(.Equal) { break true }
+        } else { false }
+        if !dup {
+            if write != i { vals[write] = v }
+            write += 1
+        }
+    }
+    vals.truncate(write)
+    true
+}
+
+priv fn walk_col_in_or(
+    q: Query, t: TableRef, key: IndexKey, aff: Affinity, e: ExprId,
+    depth: u32, max_keys: u64, dedup: KeyDedup, mut best: Option<ColInOr>,
+) {
+    let idx = e.raw.to_u64()
+    if depth >= MAX_EXPR_DEPTH || idx >= q.exprs.len() { return }
+    if q.exprs[idx].kind is .And(a, b) {
+        walk_col_in_or(q, t, key, aff, a, depth + 1, max_keys, dedup, mut best)
+        if best is .Some(.Empty) { return }
+        walk_col_in_or(q, t, key, aff, b, depth + 1, max_keys, dedup, mut best)
+        return
+    }
+    let vals: Vec<Val> = []
+    let ok = match q.exprs[idx].kind {
+        .InList(il) => collect_col_in(q, t, key, aff, il, max_keys, mut vals),
+        .Or(a, b) => collect_col_or(q, t, key, aff, a, 1, max_keys, mut vals) &&
+            collect_col_or(q, t, key, aff, b, 1, max_keys, mut vals),
+        .Lit | .Extension | .Col | .Rowid | .Star | .Neg | .Not | .Bin | .CmpCol | .And |
+            .IsNull | .SetTest | .Between | .Like | .Alias | .Truth | .Positive | .Agg |
+            .Win | .Call | .Name => false,
+    }
+    if !ok { return }
+    if vals.len() == 0 {
+        best = .Some(.Empty)
+        return
+    }
+    if dedup == .UniqueLiteralClass &&
+        !dedup_unique_literal_class(q.lits.view_of(), aff, key.coll, mut vals) {
+        return
+    }
+    let keep = match best {
+        .None => true,
+        .Some(.Empty) => false,
+        .Some(.Values(prev)) => vals.len() < prev.len(),
+    }
+    if keep { best = .Some(.Values(move vals)) }
+}
+
+priv fn narrow_keys_disjunctive(
+    q: Query, t: TableRef, keys: [IndexKey], fe: ExprId, max_keys: u64, dedup: KeyDedup,
+) -> Option<(CompositeSpec, u64, Vec<Val>)> {
+    if keys.len() == 0 || max_keys == 0 { return .None }
+    let spec = CompositeSpec {}
+    let has_in = false
+    let in_slot: u64 = 0
+    let values: Vec<Val> = []
+    let limit = std.num.min(keys.len(), MAX_INDEX_EQ + 1)
+    let k: u64 = 0
+    while k < limit {
+        let key = keys[k]
+        if key.coll is .Unknown { break }
+        let aff = column_affinity(t, key.column)
+        let n = ColNarrow {}
+        narrow_col(q, t, key, aff, false, fe, mut n)
+        if n.equal {
+            if spec.eq_count.to_u64() >= MAX_INDEX_EQ { break }
+            let .Some(edge) = n.lo else { break }
+            let slot = spec.eq_count.to_u64()
+            spec.eq_keys[slot] = key
+            spec.eq_affs[slot] = aff
+            spec.eq_vals[slot] = edge.value
+            spec.eq_count += 1
+            k += 1
+            continue
+        }
+        if !has_in && spec.eq_count.to_u64() < MAX_INDEX_EQ {
+            let found: Option<ColInOr> = .None
+            walk_col_in_or(q, t, key, aff, fe, 0, max_keys, dedup, mut found)
+            if found is .Some(.Empty) {
+                let slot = spec.eq_count.to_u64()
+                spec.eq_keys[slot] = key
+                spec.eq_affs[slot] = aff
+                spec.eq_count += 1
+                return .Some((spec, slot, []))
+            }
+            if found is .Some(.Values(vals)) {
+                let slot = spec.eq_count.to_u64()
+                spec.eq_keys[slot] = key
+                spec.eq_affs[slot] = aff
+                spec.eq_vals[slot] = .Lit(vals[0])
+                spec.eq_count += 1
+                has_in = true
+                in_slot = slot
+                values = move vals
+                k += 1
+                continue
+            }
+        }
+        if n.lo is .Some || n.hi is .Some {
+            spec.has_range = true
+            spec.range_key = key
+            spec.range_aff = aff
+            spec.range_lo = n.lo
+            spec.range_hi = n.hi
+            spec.like_byte = n.like_byte
+        }
+        break
+    }
+    if !has_in { return .None }
+    .Some((spec, in_slot, move values))
+}
+
+priv fn disjunctive_plan_score(
+    spec: CompositeSpec, shape: IndexShape, key_count: u64, values: [Val],
+) -> u64 {
+    if values.len() == 0 { return std.u64.MAX }
+    let sample = pack_access(spec)
+    let is_clustered = shape is .Clustered
+    let is_unique = shape is .UniqueSecondary | .Clustered
+    access_score(sample, is_clustered, is_unique, key_count)
+}
+
+priv fn disjunctive_beats(cand_score: u64, cand_len: u64, best: Option<DisjunctiveIndex>) -> bool {
+    match best {
+        .None => true,
+        .Some(prev) => cand_score > prev.score ||
+            (cand_score == prev.score && cand_len < prev.values.len()),
+    }
+}
+
+priv fn access_eq_count(access: IndexAccess) -> u64 {
+    match access {
+        .All => 0,
+        .Bounded(_, _, b) => if b.equal { 1 } else { 0 },
+        .Composite(s) => s.eq_count.to_u64(),
+    }
+}
+
+/// Prefer a disjunctive plan only when no index was chosen, the chosen index
+/// scans all entries, or the disjunctive plan strictly extends the same index's
+/// equality prefix (for example `a = 1 AND b IN (2, 3)`).
+priv fn disjunctive_admitted(root: u32, eq_count: u64, existing: Option<IndexPlan>) -> bool {
+    match existing {
+        .None => true,
+        .Some(ix) => ix.access is .All ||
+            (root == ix.root && eq_count > access_eq_count(ix.access)),
+    }
+}
+
+priv fn choose_disjunctive_index(
+    s: Schema, q: Query, t: TableRef, existing: Option<IndexPlan>,
+    max_keys: u64, dedup: KeyDedup,
+) -> Option<DisjunctiveIndex> {
+    if t.root == 0 || q.sources.len() == 0 || max_keys == 0 { return .None }
+    let src = q.sources[0]
+    if src.hint is .Table { return .None }
+    let .Some(fe) = q.filter else { return .None }
+    let forced = src.hint is .Force
+    let best: Option<DisjunctiveIndex> = .None
+    for i in 0..s.indexes.len() {
+        let ix = s.indexes[i]
+        if !name_eq(ix.table, src.name) { continue }
+        if src.hint is .Force(name) && !name_eq(ix.name, name) { continue }
+        let is_partial = ix.predicate.len() > 0
+        if is_partial && (!forced || !partial_index_implied(s, ix, q, t)) { continue }
+        if ix.layout.arity == 0 || ix.root < 2 || ix.layout.keys.len() == 0 { continue }
+        let found = narrow_keys_disjunctive(
+            q, t, ix.layout.keys.view_of(), fe, max_keys, dedup,
+        )
+        if found is .Some((spec, in_slot, values)) &&
+            disjunctive_admitted(ix.root, spec.eq_count.to_u64(), existing) {
+            let tail: IndexTail = if t.without_rowid { .Primary(i) } else { .Rowid }
+            let shape: IndexShape = if ix.unique { .UniqueSecondary } else { .Secondary }
+            let sc = disjunctive_plan_score(
+                spec, shape, ix.layout.keys.len(), values.view_of(),
+            )
+            let cand = DisjunctiveIndex {
+                tail, root: ix.root, arity: ix.layout.arity, spec, in_slot,
+                values: move values, score: sc,
+            }
+            if forced { return .Some(move cand) }
+            if !is_partial && disjunctive_beats(cand.score, cand.values.len(), best) {
+                best = .Some(move cand)
+            }
+        }
+        if forced { return .None }
+    }
+    if t.without_rowid && s.table_index(src.name) is .Some(ti) {
+        let table = s.tables[ti]
+        if table.cluster is .Some(cluster) && cluster.ordered && cluster.terms.len() > 0 {
+            let allow_cluster = match src.hint {
+                .Force(name) => cluster.number is .Some(n) &&
+                    name_eq(name, ddl_auto_name(src.name, n)),
+                .Auto => true,
+                .Table => false,
+            }
+            if allow_cluster {
+                let found = narrow_keys_disjunctive(
+                    q, t, cluster.terms.view_of(), fe, max_keys, dedup,
+                )
+                if found is .Some((spec, in_slot, values)) &&
+                    disjunctive_admitted(t.root, spec.eq_count.to_u64(), existing) {
+                    let sc = disjunctive_plan_score(
+                        spec, .Clustered, cluster.terms.len(), values.view_of(),
+                    )
+                    let cand = DisjunctiveIndex {
+                        tail: .Clustered(ti), root: t.root, arity: cluster.terms.len(),
+                        spec, in_slot, values: move values, score: sc,
+                    }
+                    if forced || disjunctive_beats(cand.score, cand.values.len(), best) {
+                        best = .Some(move cand)
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn has_disjunctive_plan(s: Schema, q: Query, t: TableRef, cap: u64) -> bool {
+    if t.without_rowid || t.root == 0 || q.sources.len() == 0 { return false }
+    let .Some(fe) = q.filter else { return false }
+    let forced = q.sources[0].hint is .Force
+    if !forced {
+        let range = RowRange {}
+        narrow_rows(q, t, fe, mut range)
+        if range.lo < range.hi && extract_rowid_in_or(q, t, fe, range, cap) is .Some(rids) &&
+            (rids.len() <= 1 || rids.len() < cap) {
+            return true
+        }
+    }
+    let lim = if forced { MAX_INDEX_IDS } else { cap }
+    choose_disjunctive_index(s, q, t, .None, lim, .RowidPost) is .Some
+}
