@@ -1,0 +1,251 @@
+namespace bsqlite
+
+/// File-local query helpers for `json()` BLOB input regression tests.
+@derive(Copy)
+priv struct JsonBlobQuery {}
+
+/// Extracts the sole cell from a one-row, one-column result set.
+priv fn JsonBlobQuery.only_cell(rows: RowSet) -> OwnedVal fails { Error } {
+    if rows.rows.len() != 1 || rows.cell(0, 1) is .Some { fail Error.Corrupt }
+    let .Some(cell) = rows.cell(0, 0) else { fail Error.Corrupt }
+    cell.to_owned()
+}
+
+/// Decodes a single-cell `TEXT` result as UTF-8.
+priv fn JsonBlobQuery.decode_text(rows: RowSet) -> str fails { Error } {
+    match JsonBlobQuery.only_cell(rows)? {
+        .Text(bytes) => try { std.bytes.to_str(bytes.view_of())? } catch {
+            std.Malformed => fail Error.Corrupt,
+        },
+        _ => fail Error.Corrupt,
+    }
+}
+
+/// Runs `sql` with `params` and returns its single `TEXT` cell as UTF-8.
+priv fn JsonBlobQuery.text_params(
+    mut db: Database,
+    sql: str,
+    params: [OwnedVal],
+) -> str needs { std.sys.Fs } fails { Error } {
+    JsonBlobQuery.decode_text(db.query_params(sql, params)?)?
+}
+
+/// Runs `sql` with no parameters and returns its single `TEXT` cell as UTF-8.
+priv fn JsonBlobQuery.text(mut db: Database, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    JsonBlobQuery.decode_text(db.query(sql)?)?
+}
+
+/// Runs `sql` and reports whether its single cell is `NULL`.
+priv fn JsonBlobQuery.is_null(
+    mut db: Database,
+    sql: str,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    JsonBlobQuery.only_cell(db.query(sql)?)? is .Null
+}
+
+/// Fails the test with the query text unless `sql` raises `Error.Sql`.
+priv fn JsonBlobQuery.assert_sql_error(
+    mut db: Database,
+    sql: str,
+) needs { std.sys.Fs, std.r#test.Asserts } {
+    match try db.query(sql) {
+        .Err(.Sql) => {}
+        .Err(other) => {
+            std.r#test.fail_msg("expected Error.Sql for $sql, got ${std.text.show(other)}")
+        }
+        .Ok(_) => std.r#test.fail_msg("expected Error.Sql for $sql, got Ok"),
+    }
+}
+
+test "json() accepts JSON text stored in BLOB literals, casts, parameters, and table rows" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+
+        // All multi-byte object fixtures stay away from 8-byte `{...}` inputs because
+        // SQLite 3.45+ treats an 8-byte blob starting with `0x7b` as a JSONB array header,
+        // and bsqlite does not implement JSONB.
+        let text_cases: [(str, str, str); 17] = [
+            (
+                "cast object",
+                "SELECT json(CAST('{\"name\": \"x\"}' AS BLOB))",
+                "{\"name\":\"x\"}",
+            ),
+            (
+                "typeof cast object",
+                "SELECT typeof(json(CAST('{\"name\": \"x\"}' AS BLOB)))",
+                "text",
+            ),
+            (
+                "hex literal object",
+                "SELECT json(X'7B226E616D65223A202278227D')",
+                "{\"name\":\"x\"}",
+            ),
+            (
+                "unhex computed blob",
+                "SELECT json(unhex('7B226B6579223A203132337D'))",
+                "{\"key\":123}",
+            ),
+            (
+                "two computed blobs in one row",
+                "SELECT json_array(json(unhex('5B312C325D')), json(unhex('5B332C345D')))",
+                "[[1,2],[3,4]]",
+            ),
+            (
+                "cast concatenated blob",
+                "SELECT json(CAST('{\"key\":' || ' 123}' AS BLOB))",
+                "{\"key\":123}",
+            ),
+            (
+                "array blob",
+                "SELECT json(CAST('[ 1 , true , null , \"ok\" ]' AS BLOB))",
+                "[1,true,null,\"ok\"]",
+            ),
+            (
+                "string blob",
+                "SELECT json(CAST('  \"hello world\"  ' AS BLOB))",
+                "\"hello world\"",
+            ),
+            (
+                "number blob",
+                "SELECT json(CAST('  12345  ' AS BLOB))",
+                "12345",
+            ),
+            (
+                "boolean blob",
+                "SELECT json(CAST('false' AS BLOB))",
+                "false",
+            ),
+            (
+                "null literal blob",
+                "SELECT json(CAST('null' AS BLOB))",
+                "null",
+            ),
+            (
+                "utf8 blob",
+                "SELECT json(CAST('{\"cafe\": \"caf' || char(233) || '\"}' AS BLOB))",
+                "{\"cafe\":\"caf\u{00e9}\"}",
+            ),
+            (
+                "json5 blob",
+                "SELECT json(CAST('{unquoted: 1, items: [2, 3,]}' AS BLOB))",
+                "{\"unquoted\":1,\"items\":[2,3]}",
+            ),
+            (
+                "raw high byte in string blob",
+                "SELECT hex(json(X'22FF22'))",
+                "22FF22",
+            ),
+            (
+                "typeof raw high byte in string blob",
+                "SELECT typeof(json(X'22FF22'))",
+                "text",
+            ),
+            (
+                "preserves json subtype in json_object",
+                "SELECT json_object('sub', json(CAST('{\"name\": \"x\"}' AS BLOB)))",
+                "{\"sub\":{\"name\":\"x\"}}",
+            ),
+            (
+                "preserves json subtype in json_quote",
+                "SELECT json_quote(json(CAST('{\"name\": \"x\"}' AS BLOB)))",
+                "{\"name\":\"x\"}",
+            ),
+        ]
+        for (label, sql, want) in text_cases {
+            let got = JsonBlobQuery.text(mut db, sql)?
+            std.r#test.assert_eq_str(label, got, want)
+        }
+
+        // Matches sibling json_extract and json_type on the same BLOB payload.
+        assert JsonBlobQuery.text(
+            mut db,
+            "SELECT json_extract(CAST('{\"name\": \"x\"}' AS BLOB), '$.name')",
+        )? == "x"
+        assert JsonBlobQuery.text(
+            mut db,
+            "SELECT json_type(CAST('{\"name\": \"x\"}' AS BLOB))",
+        )? == "object"
+
+        // Matches json() on a bound BLOB parameter.
+        let bound = JsonBlobQuery.text_params(
+            mut db,
+            "SELECT json(?1)",
+            [OwnedVal.blob(b"{\"bound\": [1, 2, 3]}")],
+        )?
+        assert bound == "{\"bound\":[1,2,3]}"
+
+        // Table BLOB column: inline row, overflow row (> 4 KiB), aggregate output, and NULL.
+        let _ = db.exec("CREATE TABLE docs(id INTEGER PRIMARY KEY, raw BLOB)")?
+        let big_payload = std.bytes.Bytes.new()
+        let big_want_bytes = std.bytes.Bytes.new()
+        big_payload.push_str("  {\"big\": \"")
+        big_want_bytes.push_str("{\"big\":\"")
+        for _ in 0..5000 {
+            big_payload.push_byte('a')
+            big_want_bytes.push_byte('a')
+        }
+        big_payload.push_str("\"}  ")
+        big_want_bytes.push_str("\"}")
+        let big_want = std.bytes.to_str(big_want_bytes.view_of())?
+        let _ = db.exec_params(
+            "INSERT INTO docs VALUES (1, ?1)",
+            [OwnedVal.blob(b"  { \"name\" : \"x\" , \"n\" : 42 }  ")],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO docs VALUES (2, ?1)",
+            [OwnedVal.blob(big_payload.view_of())],
+        )?
+        let _ = db.exec("INSERT INTO docs VALUES (3, NULL)")?
+
+        assert JsonBlobQuery.text(mut db, "SELECT json(raw) FROM docs WHERE id = 1")? ==
+            "{\"name\":\"x\",\"n\":42}"
+        assert JsonBlobQuery.text(mut db, "SELECT json(min(raw)) FROM docs WHERE id = 1")? ==
+            "{\"name\":\"x\",\"n\":42}"
+        assert JsonBlobQuery.text(mut db, "SELECT typeof(json(raw)) FROM docs WHERE id = 2")? ==
+            "text"
+        assert JsonBlobQuery.text(mut db, "SELECT json(raw) FROM docs WHERE id = 2")? == big_want
+        assert JsonBlobQuery.is_null(mut db, "SELECT json(raw) FROM docs WHERE id = 3")?
+    }
+}
+
+test "json() keeps scalar handling and rejects invalid BLOBs while siblings reject BLOB values" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_memory_rw()?
+        defer Database.close(move db)
+
+        assert JsonBlobQuery.is_null(mut db, "SELECT json(NULL)")?
+        assert JsonBlobQuery.is_null(mut db, "SELECT json(CAST(NULL AS BLOB))")?
+        assert JsonBlobQuery.text(mut db, "SELECT json('  {\"name\": \"x\"}  ')")? ==
+            "{\"name\":\"x\"}"
+        assert JsonBlobQuery.text(mut db, "SELECT json(-42)")? == "-42"
+        assert JsonBlobQuery.text(mut db, "SELECT json(3.25)")? == "3.25"
+
+        // Uses zeroblob(2) instead of zeroblob(1) because SQLite 3.45+ treats X'00' as JSONB null.
+        let invalid_cases: [str; 8] = [
+            "SELECT json(X'')",
+            "SELECT json(CAST('' AS BLOB))",
+            "SELECT json(zeroblob(0))",
+            "SELECT json(zeroblob(2))",
+            "SELECT json(CAST('   ' AS BLOB))",
+            "SELECT json(CAST('{bad json}' AS BLOB))",
+            "SELECT json(X'FFFE')",
+            "SELECT json(CAST('{\"name\": \"x\"} extra' AS BLOB))",
+        ]
+        for sql in invalid_cases {
+            JsonBlobQuery.assert_sql_error(mut db, sql)
+        }
+
+        // Functions that embed or quote raw SQL values still reject BLOBs per SQLite.
+        let rejected_sibling_cases: [str; 5] = [
+            "SELECT json_quote(CAST('{\"name\": \"x\"}' AS BLOB))",
+            "SELECT json_array(CAST('{\"name\": \"x\"}' AS BLOB))",
+            "SELECT json_object(CAST('name' AS BLOB), 1)",
+            "SELECT json_object('name', CAST('{\"name\": \"x\"}' AS BLOB))",
+            "SELECT json_set('{}', '$.a', CAST('{\"name\": \"x\"}' AS BLOB))",
+        ]
+        for sql in rejected_sibling_cases {
+            JsonBlobQuery.assert_sql_error(mut db, sql)
+        }
+    }
+}
