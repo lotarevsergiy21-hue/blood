@@ -1,0 +1,196 @@
+/// End-to-end regression tests for reporting multiple independent type errors inside one function
+/// across compact, TTY, `--json`, and `--all-errors` (#3762).
+namespace blood.drive
+
+test "blood check reports all independent type errors in one function across formats" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-3762-multi")?
+        defer { std.os.remove_all(dir) ?? () }
+        let pkg = "Package { name: \"errs\", src: \".\", caps: [] }\n"
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 3762, b: 1, c: 2, d: 3 }, "")?
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+
+        let root_src = "$dir/pkg-src"
+        std.os.mkdir_all(root_src)?
+        std.sys.Fs.write("$root_src/package.blood", std.bytes.of_str(pkg))?
+        let src = "namespace errs\n\npriv fn count() -> u64 { 1 }\n\npub fn main() {\n"
+        src.push("    let a: u64 = \"one\"\n")
+        src.push("    let b: str = 5\n")
+        src.push("    let c: bool = count()\n")
+        src.push("}\n")
+        std.sys.Fs.write("$root_src/main.blood", std.bytes.of_str(src))?
+        let db_src = "$dir/db-src"
+
+        let compact = qv2_run(
+            CliInvocation {
+                db: db_src.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] },
+            },
+            root_src, mut lib, id, mut prof,
+        )?
+        assert compact.code == 1
+        assert compact.text.split("rejected type_mismatch").len() == 4
+        ev_assert_substrings_in_order(
+            compact.text, ["main.blood:6:18", "main.blood:7:18", "main.blood:8:19"],
+        )
+        assert compact.text.ends_with("error: 1 definition(s) refused\n")
+
+        let all_err = qv2_run(
+            CliInvocation {
+                db: db_src.clone(), branch: "main", format: .Compact, errors: .All,
+                cmd: .Check { names: [] },
+            },
+            root_src, mut lib, id, mut prof,
+        )?
+        assert all_err.code == 1
+        assert all_err.text == compact.text
+
+        let tty = qv2_run(
+            CliInvocation {
+                db: db_src.clone(), branch: "main", format: .Tty, errors: .All,
+                cmd: .Check { names: [] },
+            },
+            root_src, mut lib, id, mut prof,
+        )?
+        assert tty.code == 1
+        assert tty.text.ends_with("error: 1 definition(s) refused\n")
+        let locs = ev_diag_frame_locs(tty.doc)
+        assert locs.len() == 3
+        assert locs[0].starts_with("main.blood:6:18")
+        assert locs[1].starts_with("main.blood:7:18")
+        assert locs[2].starts_with("main.blood:8:19")
+
+        let js = qv2_run(
+            CliInvocation {
+                db: db_src, branch: "main", format: .Json, errors: .All,
+                cmd: .Check { names: [] },
+            },
+            root_src, mut lib, id, mut prof,
+        )?
+        assert js.code == 1
+        let rep = std.json.decode<V2Report>(std.text.trim(js.text))?
+        assert !rep.ok
+        assert rep.diagnostics.len() == 3
+        for line in rep.diagnostics {
+            assert line.contains("rejected type_mismatch")
+        }
+        assert rep.diagnostics[0].contains("main.blood:6:18")
+        assert rep.diagnostics[1].contains("main.blood:7:18")
+        assert rep.diagnostics[2].contains("main.blood:8:19")
+
+        let root_dot = "$dir/pkg-dot"
+        std.os.mkdir_all(root_dot)?
+        std.sys.Fs.write("$root_dot/package.blood", std.bytes.of_str(pkg))?
+        let dot_src = "namespace errs\n\npub fn main() {\n"
+        dot_src.push("    let a: u64 = \"one\"\n")
+        dot_src.push("    let b: str = 5\n")
+        dot_src.push("    let c: bool = \"x\".len()\n")
+        dot_src.push("}\n")
+        std.sys.Fs.write("$root_dot/main.blood", std.bytes.of_str(dot_src))?
+        let dot_js = qv2_run(
+            CliInvocation {
+                db: "$dir/db-dot", branch: "main", format: .Json, errors: .All,
+                cmd: .Check { names: [] },
+            },
+            root_dot, mut lib, id, mut prof,
+        )?
+        assert dot_js.code == 1
+        let dot_rep = std.json.decode<V2Report>(std.text.trim(dot_js.text))?
+        assert !dot_rep.ok
+        assert dot_rep.diagnostics.len() == 3
+        assert dot_rep.diagnostics[0].contains("main.blood:4:18")
+        assert dot_rep.diagnostics[0].contains("rejected type_mismatch")
+        assert dot_rep.diagnostics[1].contains("main.blood:5:18")
+        assert dot_rep.diagnostics[1].contains("rejected type_mismatch")
+        assert dot_rep.diagnostics[2].contains("main.blood:6:19")
+        assert dot_rep.diagnostics[2].contains("rejected dot_call")
+
+        let root_dup = "$dir/pkg-dup"
+        std.os.mkdir_all(root_dup)?
+        std.sys.Fs.write("$root_dup/package.blood", std.bytes.of_str(pkg))?
+        let dup_src = "namespace errs\n\npub fn main() {\n"
+        dup_src.push("    let a: u64 = \"one\"\n")
+        dup_src.push("    let b: u64 = \"two\"\n")
+        dup_src.push("}\n")
+        std.sys.Fs.write("$root_dup/main.blood", std.bytes.of_str(dup_src))?
+        let db_dup = "$dir/db-dup"
+
+        let dup_cmp = qv2_run(
+            CliInvocation {
+                db: db_dup.clone(), branch: "main", format: .Compact, errors: .All,
+                cmd: .Check { names: [] },
+            },
+            root_dup, mut lib, id, mut prof,
+        )?
+        assert dup_cmp.code == 1
+        ev_assert_substrings_in_order(dup_cmp.text, ["main.blood:4:18", "main.blood:5:18"])
+        assert dup_cmp.text.split("rejected type_mismatch").len() == 3
+        assert dup_cmp.text.ends_with("error: 1 definition(s) refused\n")
+
+        let dup_tty = qv2_run(
+            CliInvocation {
+                db: db_dup.clone(), branch: "main", format: .Tty, errors: .All,
+                cmd: .Check { names: [] },
+            },
+            root_dup, mut lib, id, mut prof,
+        )?
+        assert dup_tty.code == 1
+        let dup_locs = ev_diag_frame_locs(dup_tty.doc)
+        assert dup_locs.len() == 2
+        assert dup_locs[0].starts_with("main.blood:4:18")
+        assert dup_locs[1].starts_with("main.blood:5:18")
+
+        let dup_js = qv2_run(
+            CliInvocation {
+                db: db_dup, branch: "main", format: .Json, errors: .All,
+                cmd: .Check { names: [] },
+            },
+            root_dup, mut lib, id, mut prof,
+        )?
+        assert dup_js.code == 1
+        let dup_rep = std.json.decode<V2Report>(std.text.trim(dup_js.text))?
+        assert !dup_rep.ok
+        assert dup_rep.diagnostics.len() == 2
+        assert dup_rep.diagnostics[0].contains("main.blood:4:18")
+        assert dup_rep.diagnostics[1].contains("main.blood:5:18")
+
+        let root_mix = "$dir/pkg-mix"
+        std.os.mkdir_all(root_mix)?
+        std.sys.Fs.write("$root_mix/package.blood", std.bytes.of_str(pkg))?
+        let mixed_src = "namespace errs\n\n"
+        mixed_src.push("priv fn take_u64(x: u64) {}\n")
+        mixed_src.push("priv fn take_str(x: str) {}\n")
+        mixed_src.push("pub fn f() -> u64 {\n")
+        mixed_src.push("    let a: u64 = \"one\"\n")
+        mixed_src.push("    let b: u64 = a + 1\n")
+        mixed_src.push("    take_u64(\"bad\")\n")
+        mixed_src.push("    take_str(true)\n")
+        mixed_src.push("    b\n")
+        mixed_src.push("}\n")
+        mixed_src.push("pub fn tail_bad() -> u64 {\n")
+        mixed_src.push("    let a: u64 = \"one\"\n")
+        mixed_src.push("    \"two\"\n")
+        mixed_src.push("}\n")
+        std.sys.Fs.write("$root_mix/main.blood", std.bytes.of_str(mixed_src))?
+
+        let mixed_cmp = qv2_run(
+            CliInvocation {
+                db: "$dir/db-mix", branch: "main", format: .Compact, errors: .All,
+                cmd: .Check { names: [] },
+            },
+            root_mix, mut lib, id, mut prof,
+        )?
+        assert mixed_cmp.code == 1
+        assert mixed_cmp.text.split("rejected type_mismatch").len() == 6
+        ev_assert_substrings_in_order(
+            mixed_cmp.text,
+            [
+                "main.blood:6:18", "main.blood:8:14", "main.blood:9:14",
+                "main.blood:13:5", "main.blood:13:18",
+            ],
+        )
+        assert !mixed_cmp.text.contains("main.blood:7:")
+        assert mixed_cmp.text.ends_with("error: 2 definition(s) refused\n")
+    }
+}
