@@ -278,15 +278,57 @@ test "forked child reads non-UTF-8 env_at and spawns child via inherited_env wit
             }
             if !saw_raw_bad || !saw_raw_home || walked != raw_count { return false }
 
-            // Spawning a real child process inherits the environment without trapping exit 101.
-            let cmd: std.sys.Command = std.sys.command("/bin/sh")
+            // Spawning a real child process inherits non-UTF-8 bytes verbatim (and still strips
+            // internal profile stats variables) without trapping exit 101.
+            let v_prof = alloc_cbytes(b"99")
+            let rc_prof = provide { RtArgsChildSys } {
+                RtArgsChildSys.setenv_ptr("BLOOD_PROFILE_STATS_FD", CStrPtr.Raw { addr: v_prof }, 1)
+            }
+            rt_free(v_prof)
+            if rc_prof != 0 { return false }
+            let cmd = std.sys.command("/bin/sh")
             std.sys.arg(mut cmd, "-c")
             std.sys.arg(mut cmd, "printf '%s' \"$$BLOOD_TEST_AFTER_FF\"")
+            let raw_cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut raw_cmd, "-c")
+            std.sys.arg(mut raw_cmd, "printf '%s' \"$$BLOOD_TEST_HOME_FF\"")
+            let cwd_cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut cwd_cmd, "-c")
+            std.sys.arg(mut cwd_cmd, "printf '%s' \"$$BLOOD_TEST_NO_COLOR_FF\"")
+            std.sys.in_dir(mut cwd_cmd, "/")
+            let prof_cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut prof_cmd, "-c")
+            std.sys.arg(mut prof_cmd, "test -z \"$${BLOOD_PROFILE_STATS_FD+x}\"")
+            let raw_argv: Vec<std.bytes.Bytes> = []
+            for word in ["/bin/sh", "-c", "printf '%s' \"$$BLOOD_TEST_HOME_FF\""] {
+                let one = std.bytes.Bytes.with_capacity(word.len())
+                one.push_str(word)
+                raw_argv.push(move one)
+            }
+            let rc_batch = std.sys.RawCommand.new(move raw_argv)
             try {
-                let outs: Vec<std.sys.Output> = provide { std.sys.SystemProcess } { std.sys.run_batch([cmd], 1)? }
-                outs[0].status is std.sys.Exit.Code { code: 0u8 } && outs[0].stdout == "ok"
+                let (outs, raw_out, cwd_out, prof_out, batch_out) = provide {
+                    std.sys.SystemProcess
+                } {
+                    (
+                        std.sys.run_batch([cmd], 1)?,
+                        std.sys.run_bytes(raw_cmd, 64)?,
+                        std.sys.run_bytes(cwd_cmd, 64)?,
+                        std.sys.run_bytes(prof_cmd, 64)?,
+                        std.sys.run_bytes_batch([rc_batch], 1)?,
+                    )
+                }
+                outs[0].status is .Code { code: 0 }
+                    && outs[0].stdout == "ok"
+                    && raw_out.status is .Code { code: 0 }
+                    && std.bytes.eq(raw_out.stdout.view_of(), want_home_val)
+                    && cwd_out.status is .Code { code: 0 }
+                    && std.bytes.eq(cwd_out.stdout.view_of(), want_bad_val)
+                    && prof_out.status is .Code { code: 0 }
+                    && batch_out[0].status is .Code { code: 0 }
+                    && std.bytes.eq(batch_out[0].stdout.view_of(), want_home_val)
             } catch {
-                std.sys.IoError { .. } => false,
+                std.sys.IoError => false,
             }
         })?
     }
