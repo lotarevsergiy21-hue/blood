@@ -1,0 +1,232 @@
+/// Regression tests scoping type-only foreign hints to parsed type positions.
+namespace blood.diag
+
+priv struct ForeignTypeResolved {
+    priv diag: blood.Diag
+    priv resolved: ResolvedSpan
+    priv unscoped: str
+    priv scoped: str
+}
+
+priv fn foreign_type_resolve_case(
+    path: str,
+    src: str,
+    item_idx: u32,
+) -> Option<ForeignTypeResolved> fails { blood.Rejected, blood.Unsupported } {
+    let surf = blood.resolve.parse_for_path(path, src)?
+    let names = blood.resolve.spec_names([
+        "repro.foo", "repro.Foo", "std.Option", "std.Show", "std.Show.show", "std.text.concat",
+    ])
+    let slot_names = blood.drive_core.slot_names_of(.None)
+    try {
+        let _ = blood.resolve.resolve_presented_at(surf, item_idx, names, path)?
+        .None
+    } catch {
+        blood.Rejected { diags } => {
+            if diags.len() == 0 { return .None }
+            let d = diags[0].clone()
+            let .Text { lo, hi } = d.site else { return .None }
+            let span = resolved_span_at(path, src, lo.to_u64(), hi.to_u64())
+            let unscoped = diag_hint(d, slot_names)
+            let scoped = diag_hint_resolved(d, slot_names, .Some(span.clone()))
+            .Some(ForeignTypeResolved { diag: d, resolved: span, unscoped, scoped })
+        }
+        other => fail other
+    }
+}
+
+priv fn foreign_type_span_hint(src: str, needle: str, name: str) -> str {
+    let lo = try { src.find(needle)? } catch { std.NotFound => return "<missing>" }
+    let hi = lo + needle.len()
+    let d = blood.Diag {
+        code: .UnboundName,
+        site: .Text { lo: lo.to_u32(), hi: hi.to_u32() },
+        args: [.Word { text: name.clone() }],
+    }
+    let names = blood.drive_core.slot_names_of(.None)
+    diag_hint_resolved(d, names, .Some(resolved_span_at("main.blood", src, lo, hi)))
+}
+
+test "foreign_type_name matches foreign_name for type-only rows only" {
+    for name in [
+        "usize", "uint", "size_t", "uint64", "uint64_t",
+        "isize", "int", "Int", "long", "int64", "int64_t",
+        "float", "double", "number", "float64", "Float", "float32",
+        "byte", "uint8", "char", "rune",
+        "string", "String", "std.string.String",
+        "boolean", "Bool",
+        "void", "Void", "unit",
+    ] {
+        let ty = blood.foreign_type_name(name)
+        assert ty != ""
+        assert ty == blood.foreign_name(name)
+    }
+    for name in [
+        "None", "Some", "Ok", "Err", "True", "False",
+        "len", "append", "range", "print", "println",
+        "set", "dict", "map", "list", "array",
+        "HashMap", "HashSet", "ArrayList", "BTreeMap",
+        "foo", "u64", "f64", "str", "",
+    ] {
+        assert blood.foreign_type_name(name) == ""
+    }
+}
+
+test "foreign type hints are suppressed outside type positions and kept inside them" {
+    let src = """
+namespace repro
+// café UTF-8 prefix before items
+
+fn f_call() -> u8 { let _ = number("12"); 0 }
+fn f_add() -> u8 { let _ = number + 1; 0 }
+fn f_val() -> u8 { let _ = int; 0 }
+fn f_void_val() -> u8 { let _ = void; 0 }
+fn f_dotcall() -> u8 { let _ = number.foo(); 0 }
+fn f_str_dot() -> u8 { let _ = String.from("a"); 0 }
+fn f_ctor() -> u8 { let _ = number { a: 1 }; 0 }
+fn f_gcall() -> u8 { let _ = number<u64>(); 0 }
+fn f_interp() -> str { "$${number}" }
+fn f_closure_val() { let _ = { x: u64 => number(x) } }
+fn f_ty(a: number) {}
+fn f_ret() -> void {}
+fn f_let_ty() { let x: int = 1; let _ = x }
+fn f_tapp() -> u8 { let _ = foo<number>(); 0 }
+struct S { label: string }
+fn f_closure_ty() { let _ = { x: boolean => x } }
+fn f_std_string(s: std.string.String) {}
+fn f_param_ty(a: number<u64>) {}
+type Alias = number where self > 0
+enum Tagged { Val { item: number } }
+const LIMIT: int = 0
+impl Foo for int {}
+fn f_opt(x: Option<number>) {}
+fn f_tup(x: (int, string)) {}
+fn f_slice(x: [int]) {}
+fn f_set() -> u8 { let _ = set(); 0 }
+fn f_none() -> u8 { let _ = None; 0 }
+fn f_len() -> u8 { let _ = len("abc"); 0 }
+fn f_map() -> u8 { let _ = map(); 0 }
+fn f_list() -> u8 { let _ = list(); 0 }
+"""
+    let suppressed: Vec<(u32, str)> = [
+        (0, "number"),
+        (1, "number"),
+        (2, "int"),
+        (3, "void"),
+        (4, "number"),
+        (5, "String"),
+        (6, "number"),
+        (7, "number"),
+        (8, "number"),
+        (9, "number"),
+    ]
+    for (idx, word) in suppressed {
+        let .Some(got) = foreign_type_resolve_case("main.blood", src, idx)? else {
+            assert false
+            continue
+        }
+        assert got.diag.code is .UnboundName
+        assert hint_word(got.diag) == word
+        assert blood.foreign_type_name(word) != ""
+        assert got.unscoped != ""
+        assert got.scoped == ""
+    }
+
+    let kept_cases: Vec<(u32, str, str)> = [
+        (10, "number", "`f64`"),
+        (11, "void", "leaves the return type out"),
+        (12, "int", "`i64`"),
+        (13, "number", "`f64`"),
+        (14, "string", "`str`"),
+        (15, "boolean", "`bool`"),
+        (16, "std.string.String", "`str`"),
+        (17, "number", "`f64`"),
+        (18, "number", "`f64`"),
+        (19, "number", "`f64`"),
+        (20, "int", "`i64`"),
+        (21, "int", "`i64`"),
+        (22, "number", "`f64`"),
+        (23, "int", "`i64`"),
+        (24, "int", "`i64`"),
+        (25, "set", "Set.new()"),
+        (26, "None", ".None"),
+        (27, "len", "x.len()"),
+        (28, "map", "Map.new()"),
+        (29, "list", "`Vec<T>`"),
+    ]
+    for (idx, word, needle) in kept_cases {
+        let .Some(got) = foreign_type_resolve_case("main.blood", src, idx)? else {
+            assert false
+            continue
+        }
+        assert got.diag.code is .UnboundName
+        assert hint_word(got.diag) == word
+        assert got.scoped.contains(needle)
+    }
+
+    let .Some(call_case) = foreign_type_resolve_case("main.blood", src, 0)? else {
+        assert false
+        return
+    }
+    let .Some(ty_case) = foreign_type_resolve_case("main.blood", src, 10)? else {
+        assert false
+        return
+    }
+    let names = blood.drive_core.slot_names_of(.None)
+    let call_why = blood.drive.Why.Rejected { diags: [call_case.diag.clone()] }
+    let ty_why = blood.drive.Why.Rejected { diags: [ty_case.diag.clone()] }
+    assert fault_hint_resolved(call_why, names, .Some(call_case.resolved.clone())) == ""
+    assert fault_hint_resolved(ty_why, names, .Some(ty_case.resolved.clone())).contains("`f64`")
+    let call_j = diag_json_of(call_case.diag, names, .Some(call_case.resolved), .None)
+    let ty_j = diag_json_of(ty_case.diag, names, .Some(ty_case.resolved), .None)
+    let call_json = std.json.encode(call_j)
+    let ty_json = std.json.encode(ty_j)
+    assert !call_json.contains("`f64`")
+    assert ty_json.contains("`f64`")
+}
+
+test "foreign type hint scoping keeps non-foreign hints and works without namespace" {
+    let bare = "fn f(a: number) {}\nfn g() -> u8 { let _ = number(\"12\"); 0 }\n"
+    let .Some(h_ty) = foreign_type_resolve_case("main.blood", bare, 0)? else {
+        assert false
+        return
+    }
+    assert h_ty.scoped.contains("`f64`")
+    let .Some(h_call) = foreign_type_resolve_case("main.blood", bare, 1)? else {
+        assert false
+        return
+    }
+    assert h_call.unscoped != ""
+    assert h_call.scoped == ""
+
+    assert foreign_type_span_hint("fn g() { let _ = number(1) }", "number", "number") == ""
+    assert foreign_type_span_hint("fn g(a: number) {}", "number", "number").contains("`f64`")
+    assert foreign_type_span_hint("fn g() { let _ = None }", "None", "None").contains(".None")
+    assert foreign_type_span_hint(
+        "fn g() { let _ = std.test.Asserts }",
+        "std.test.Asserts",
+        "std.test.Asserts",
+    ).contains("needs { std.test.Asserts }")
+
+    let local_src = "fn g(a: number) {}"
+    let lo = local_src.find("number")?
+    let local_diag = blood.Diag {
+        code: .UnboundName,
+        site: .Text { lo: lo.to_u32(), hi: (lo + 6).to_u32() },
+        args: [
+            .Word { text: "number" },
+            .Word { text: "number is not bound; did you mean numbers?" },
+            .Num { n: 0 },
+        ],
+    }
+    let names = blood.drive_core.slot_names_of(.None)
+    let local_span = resolved_span_at("main.blood", local_src, lo, lo + 6)
+    assert diag_hint_resolved(local_diag, names, .Some(local_span)) == ""
+
+    let unspanned = blood.Diag {
+        code: .UnboundName,
+        site: .Whole,
+        args: [.Word { text: "number" }],
+    }
+    assert diag_hint_resolved(unspanned, names, .None).contains("`f64`")
+}

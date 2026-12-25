@@ -374,10 +374,8 @@ pub fn diag_hint(d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
             let name = hint_word(d)
             if name == "std.test.Asserts" {
                 "`assert` resolves through the `std.test.Asserts` service. Inside a `test \"...\" { ... }` block the wiring is automatic, so this name is unbound only while the std library is missing from the store — finish a `blood load .` against the std store and re-run; outside a test, declare `needs { std.test.Asserts }` on the body that asserts"
-            } else if blood.resolve.unbound_means_local(d) {
-                ""
             } else {
-                blood.foreign_name(name)
+                unbound_foreign_hint(d, name, .All)
             }
         }
         blood.Code.TraitImpl => trait_impl_hint(d, names)
@@ -670,6 +668,49 @@ priv fn coalesce_precedence_hint(d: blood.Diag, resolved: Option<ResolvedSpan>) 
     ""
 }
 
+/// Which `blood.foreign_name` rows `unbound_foreign_hint` may return.
+@derive(Copy)
+priv enum ForeignHintScope { All, ValueOnly }
+
+/// Foreign-name lookup for `Code.UnboundName`, skipping type-only rows (`blood.foreign_type_name`)
+/// when the resolved site is not a parsed type path while keeping local-typo precedence in one
+/// place.
+priv fn unbound_foreign_hint(d: blood.Diag, name: str, scope: ForeignHintScope) -> str {
+    if blood.resolve.unbound_means_local(d) {
+        ""
+    } else if scope is .ValueOnly && blood.foreign_type_name(name) != "" {
+        ""
+    } else {
+        blood.foreign_name(name)
+    }
+}
+
+/// Whether `d` names a type-only foreign spelling whose resolved span sits outside any parsed
+/// `SurfaceTypeKind.Path` (e.g. `number("12")`, `number + 1`, or `let total = int`).
+priv fn resolved_outside_type(d: blood.Diag, resolved: Option<ResolvedSpan>) -> bool {
+    let name = hint_word(d)
+    if name == "" || blood.foreign_type_name(name) == "" { return false }
+    let .Some(res) = resolved else { return false }
+    let (lo, hi) = blood.drive_core.clamp_span(res.source, res.span.start, res.span.end)
+    if lo >= hi || hi > res.source.len() { return false }
+    let (tlo, thi) = trim_trivia_bounds(res.source, lo, hi)
+    if tlo >= thi { return false }
+    let .Some(surf) = parse_surface_for_path(res.span.path, res.source) else { return false }
+    !surf.types.any({ t =>
+        if t.kind is .Path {
+            let (rlo, rhi) = blood.drive_core.clamp_span(
+                res.source,
+                t.span.lo.to_u64(),
+                t.span.hi.to_u64(),
+            )
+            let (ttlo, tthi) = trim_trivia_bounds(res.source, rlo, rhi)
+            ttlo == tlo && tthi == thi
+        } else {
+            false
+        }
+    })
+}
+
 /// Bare `$name` interpolation stops before `.`, so `"$s.lines"` fails `std.Show` for `s` instead
 /// of reading `s.lines`. When `resolved` points at a bare `$ident` immediately followed by named
 /// `.member` segments (and not a `.method(` call or `.field[` index), suggest wrapping the access
@@ -702,7 +743,11 @@ priv fn diag_hint_resolved(d: blood.Diag, names: blood.drive_core.SlotNames, res
     let interp = interp_field_access_hint(d, names, resolved)
     if interp != "" { return interp }
     let precedence = coalesce_precedence_hint(d, resolved)
-    if precedence != "" { precedence } else { diag_hint(d, names) }
+    if precedence != "" { return precedence }
+    if d.code is .UnboundName && resolved_outside_type(d, resolved) {
+        return unbound_foreign_hint(d, hint_word(d), .ValueOnly)
+    }
+    diag_hint(d, names)
 }
 
 priv fn fault_hint_resolved(why: blood.drive.Why, names: blood.drive_core.SlotNames, resolved: Option<ResolvedSpan>) -> str {
