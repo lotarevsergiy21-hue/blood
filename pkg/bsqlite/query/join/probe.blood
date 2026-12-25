@@ -241,8 +241,8 @@ priv fn clear_packed_tuple(packed_locals: [u32], start: u64, bytes: u64, mut tup
 
 /// Decodes demanded fields of a local 1-byte-header SQLite record directly into
 /// `tuple` without filling `Rec` offset vectors. Returns `false` (leaving
-/// `tuple.bytes` truncated back) for short records, reals, multi-byte serial
-/// types, or headers requiring full `record_prefix` validation.
+/// `tuple.bytes` untouched) for short records, multi-byte serial types, or
+/// headers requiring full `record_prefix` validation.
 @inline @overflow(wrap)
 priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64, mut tuple: Tuple) -> bool fails { Error } {
     let need: u64 = sscan.fast_need.to_u64()
@@ -271,7 +271,6 @@ priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64
         body += w
     }
     if 1 + need == hlen && body != payload.len { return false }
-    let mark: u64 = tuple.bytes.len()
     if sscan.has_rowid && sscan.need_rowid { tuple.values[start] = Val.Int(rowid) }
     for i in 0..sscan.fast_count.to_u64() {
         let dst: u64 = start + sscan.fast_dst[i].to_u64()
@@ -286,8 +285,8 @@ priv fn load_local_fast(payload: [u8], rowid: i64, sscan: SourceScan, start: u64
             tuple.values[dst] = Val.Null
         } else if st <= 9u8 {
             if st == 7u8 {
-                tuple.bytes.truncate(mark)
-                return false
+                tuple.values[dst] = val_from_serial_inner(payload, 7u64, off)?
+                continue
             }
             let iv: i64 = read_int_fast(payload, off, st)
             tuple.values[dst] = if sscan.fast_real[i] { Val.Real(iv.to_f64()) } else { Val.Int(iv) }
@@ -583,6 +582,174 @@ priv fn load_rowid_fast(mut p: Pager, table: Table, sscan: SourceScan, rowid: i6
     load_rowid_into_tuple(mut p, table, sscan, rowid, start, must_exist, mut ps.buf, mut tuple, mut ps.cell_tmp)?
 }
 
+/// Load `sscan`'s demanded columns from a local record payload into `tuple`,
+/// trying `load_local_fast` when enabled and skipping `rec_fill` when `rec`
+/// already covers `sscan.scan.need`.
+priv fn load_local_scan(
+    fast_paths: bool, src: TableRef, sscan: SourceScan, payload: [u8], rowid: i64,
+    start: u64, mut parsed_need: u64, mut rec: Rec, mut tuple: Tuple,
+    mut cell_tmp: std.bytes.Bytes,
+) fails { Error } {
+    if fast_paths && sscan.fast_load &&
+        load_local_fast(payload, rowid, sscan, start, mut tuple)? {
+        return
+    }
+    if sscan.scan.need > parsed_need {
+        rec_fill(payload, sscan.scan.need, mut rec)?
+        parsed_need = sscan.scan.need
+    }
+    load_fields_into_tuple(src, sscan, payload, rowid, rec, start, mut tuple, mut cell_tmp)?
+}
+
+@derive(Copy)
+priv enum AdmitSplit {
+    Done,
+    FallbackDirect,
+}
+
+priv fn finish_admit_tuple(
+    sscan: SourceScan, start: u64, mut tuple: Tuple, mut m: MatOut,
+) fails { Error } {
+    let slot_cost: u64 = if sscan.pack { STORED_SLOT_BYTES } else { 0 }
+    let buf: Buf = Buf { row: tuple.bytes.view_of(), lits: b"", agg: b"" }
+    let out: OutRow = new_admit_row(sscan)?
+    for loc in sscan.packed_locals {
+        let v: Val = tuple.values[start + loc.to_u64()]
+        charge(mut out.bytes, slot_cost + val_bytes(v, buf).len())?
+        if sscan.pack {
+            out.vals.push(owned_of(v, buf))
+        } else {
+            out.vals[loc] = owned_of(v, buf)
+        }
+    }
+    clear_packed_tuple(sscan.packed_locals.view_of(), start, 0, mut tuple)
+    push_admit_row(move out, mut m)?
+}
+
+priv fn admit_local_split(
+    fast_paths: bool, q: Query, t: TableRef, src: TableRef, sscan: SourceScan,
+    sp: FilterSplit, payload: [u8], rowid: i64, start: u64, filters: [ExprId],
+    mut rec: Rec, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes,
+    mut m: MatOut,
+) -> AdmitSplit fails { Error } {
+    tuple.bytes.clear()
+    let parsed_need: u64 = 0
+    match (try load_local_scan(
+        fast_paths, src, sp.filter, payload, rowid, start,
+        mut parsed_need, mut rec, mut tuple, mut cell_tmp,
+    )) {
+        .Ok => {
+            if !eval_filters(q, t, filters, tuple, mut tmp)? {
+                clear_packed_tuple(sp.filter.packed_locals.view_of(), start, 0, mut tuple)
+                return .Done
+            }
+            match (try load_local_scan(
+                fast_paths, src, sp.rest, payload, rowid, start,
+                mut parsed_need, mut rec, mut tuple, mut cell_tmp,
+            )) {
+                .Ok => {
+                    finish_admit_tuple(sscan, start, mut tuple, mut m)?
+                    return .Done
+                }
+                .Err(.ResourceLimit) => {
+                    // The filter already accepted this row; materialize directly
+                    // without buffering into `tuple.bytes`.
+                    clear_packed_tuple(sscan.packed_locals.view_of(), start, 0, mut tuple)
+                }
+                .Err(e) => fail e,
+            }
+        }
+        .Err(.ResourceLimit) => {
+            clear_packed_tuple(sp.filter.packed_locals.view_of(), start, 0, mut tuple)
+            m.filtered = false
+        }
+        .Err(e) => fail e,
+    }
+    if sscan.scan.need > parsed_need {
+        rec_fill(payload, sscan.scan.need, mut rec)?
+    }
+    .FallbackDirect
+}
+
+priv fn admit_local_row(
+    fast_paths: bool, q: Query, t: TableRef, src: TableRef, sscan: SourceScan,
+    split: Option<FilterSplit>, payload: [u8], rowid: i64, start: u64, filters: [ExprId],
+    mut rec: Rec, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes,
+    mut m: MatOut,
+) fails { Error } {
+    if split is .Some(sp) {
+        if admit_local_split(
+            fast_paths, q, t, src, sscan, sp, payload, rowid, start, filters,
+            mut rec, mut tuple, mut cell_tmp, mut tmp, mut m,
+        )? is .FallbackDirect {
+            admit_payload_direct(src, sscan, payload, rowid, rec, mut cell_tmp, mut m)?
+        }
+        return
+    }
+    if sscan.scan.need > 0 { rec_fill(payload, sscan.scan.need, mut rec)? }
+    admit_payload(
+        q, t, src, sscan, payload, rowid, rec, start, filters,
+        mut tuple, mut cell_tmp, mut tmp, mut m,
+    )?
+}
+
+priv fn admit_cell_split(
+    mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan,
+    sp: FilterSplit, cell: TableCell, start: u64, filters: [ExprId],
+    mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes,
+    mut tmp: std.bytes.Bytes, mut m: MatOut,
+) -> AdmitSplit needs { std.sys.Fs } fails { Error } {
+    let src = table_ref_of(table)
+    let u = usable(p)
+    if cell.local == cell.total {
+        let payload = b.page.view_range(cell.payload_off, cell.payload_off + cell.local)
+        let res = admit_local_split(
+            p.fast_paths, q, t, src, sscan, sp, payload, cell.rowid, start, filters,
+            mut b.rec, mut tuple, mut cell_tmp, mut tmp, mut m,
+        )?
+        if res is .FallbackDirect {
+            admit_payload_direct(src, sscan, payload, cell.rowid, b.rec, mut cell_tmp, mut m)?
+        }
+        return .Done
+    }
+    tuple.bytes.clear()
+    let f_page = b.page.view_range(0, u)
+    let f_tail = load_row(mut p, f_page, cell, sp.filter.scan, mut b.rec, mut b.bytes)?
+    let f_payload = row_payload(f_page, cell, f_tail, b.bytes)
+    match (try load_fields_into_tuple(
+        src, sp.filter, f_payload, cell.rowid, b.rec, start, mut tuple, mut cell_tmp,
+    )) {
+        .Ok => {
+            if !eval_filters(q, t, filters, tuple, mut tmp)? {
+                clear_packed_tuple(sp.filter.packed_locals.view_of(), start, 0, mut tuple)
+                return .Done
+            }
+            let r_page = b.page.view_range(0, u)
+            let r_tail = load_row(mut p, r_page, cell, sp.rest.scan, mut b.rec, mut b.bytes)?
+            let r_payload = row_payload(r_page, cell, r_tail, b.bytes)
+            match (try load_fields_into_tuple(
+                src, sp.rest, r_payload, cell.rowid, b.rec, start, mut tuple, mut cell_tmp,
+            )) {
+                .Ok => {
+                    finish_admit_tuple(sscan, start, mut tuple, mut m)?
+                    .Done
+                }
+                .Err(.ResourceLimit) => {
+                    clear_packed_tuple(sscan.packed_locals.view_of(), start, 0, mut tuple)
+                    .FallbackDirect
+                }
+                .Err(e) => fail e,
+            }
+        }
+        .Err(.ResourceLimit) => {
+            clear_packed_tuple(sp.filter.packed_locals.view_of(), start, 0, mut tuple)
+            m.filtered = false
+            .FallbackDirect
+        }
+        .Err(e) => fail e,
+    }
+}
+
 priv fn load_rowid_into_tuple(mut p: Pager, table: Table, sscan: SourceScan, rowid: i64, start: u64, must_exist: bool, mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error } {
     let try_fast: bool = p.fast_paths && sscan.fast_load
     let overflow: Option<TableCell> = {
@@ -644,25 +811,15 @@ priv fn push_admit_row(move out: OutRow, mut m: MatOut) fails { Error } {
 }
 
 priv fn admit_payload(q: Query, t: TableRef, src: TableRef, sscan: SourceScan, payload: [u8], rowid: i64, rec: Rec, start: u64, filters: [ExprId], mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes, mut m: MatOut) fails { Error } {
-    let slot_cost: u64 = if sscan.pack { STORED_SLOT_BYTES } else { 0 }
-    if filters.len > 0 {
+    if filters.len() > 0 {
         tuple.bytes.clear()
         match (try load_fields_into_tuple(src, sscan, payload, rowid, rec, start, mut tuple, mut cell_tmp)) {
-            .Ok(_) => {
-                let ok: bool = eval_filters(q, t, filters, tuple, mut tmp)?
-                if !ok {
+            .Ok => {
+                if !eval_filters(q, t, filters, tuple, mut tmp)? {
                     clear_packed_tuple(sscan.packed_locals.view_of(), start, 0, mut tuple)
                     return
                 }
-                let buf: Buf = Buf { row: tuple.bytes.view_of(), lits: b"", agg: b"" }
-                let out: OutRow = new_admit_row(sscan)?
-                for loc in sscan.packed_locals {
-                    let v: Val = tuple.values[start + loc.to_u64()]
-                    charge(mut out.bytes, slot_cost + val_bytes(v, buf).len)?
-                    if sscan.pack { out.vals.push(owned_of(v, buf)) } else { out.vals[loc] = owned_of(v, buf) }
-                }
-                clear_packed_tuple(sscan.packed_locals.view_of(), start, 0, mut tuple)
-                push_admit_row(move out, mut m)?
+                finish_admit_tuple(sscan, start, mut tuple, mut m)?
                 return
             }
             .Err(.ResourceLimit) => {
@@ -674,6 +831,14 @@ priv fn admit_payload(q: Query, t: TableRef, src: TableRef, sscan: SourceScan, p
             .Err(e) => fail e,
         }
     }
+    admit_payload_direct(src, sscan, payload, rowid, rec, mut cell_tmp, mut m)?
+}
+
+priv fn admit_payload_direct(
+    src: TableRef, sscan: SourceScan, payload: [u8], rowid: i64, rec: Rec,
+    mut cell_tmp: std.bytes.Bytes, mut m: MatOut,
+) fails { Error } {
+    let slot_cost: u64 = if sscan.pack { STORED_SLOT_BYTES } else { 0 }
     let row: RowView = RowView {
         table: src, payload, rowid,
         types: rec.types.view_of(), offsets: rec.offs.view_of(), aggs: [], values: [], sql: sscan.scan.sql,
@@ -697,14 +862,41 @@ priv fn admit_payload(q: Query, t: TableRef, src: TableRef, sscan: SourceScan, p
     push_admit_row(move out, mut m)?
 }
 
-priv fn admit_copied_cell(mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan, cell: TableCell, start: u64, filters: [ExprId], mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes, mut m: MatOut) needs { std.sys.Fs } fails { Error } {
+priv fn admit_copied_cell(
+    mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan,
+    split: Option<FilterSplit>, cell: TableCell, start: u64, filters: [ExprId],
+    mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes,
+    mut tmp: std.bytes.Bytes, mut m: MatOut,
+) needs { std.sys.Fs } fails { Error } {
+    if split is .Some(sp) {
+        if admit_cell_split(
+            mut p, q, t, table, sscan, sp, cell, start, filters,
+            mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+        )? is .Done {
+            return
+        }
+        let page: [u8] = b.page.view_range(0, usable(p))
+        let tail: RowTail = load_row(mut p, page, cell, sscan.scan, mut b.rec, mut b.bytes)?
+        let payload: [u8] = row_payload(page, cell, tail, b.bytes)
+        admit_payload_direct(
+            table_ref_of(table), sscan, payload, cell.rowid, b.rec, mut cell_tmp, mut m,
+        )?
+        return
+    }
     let page: [u8] = b.page.view_range(0, usable(p))
     let tail: RowTail = load_row(mut p, page, cell, sscan.scan, mut b.rec, mut b.bytes)?
     let payload: [u8] = row_payload(page, cell, tail, b.bytes)
     admit_payload(q, t, table_ref_of(table), sscan, payload, cell.rowid, b.rec, start, filters, mut tuple, mut cell_tmp, mut tmp, mut m)?
 }
 
-priv fn admit_rowid(mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan, rowid: i64, must_exist: bool, start: u64, filters: [ExprId], mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes, mut m: MatOut) needs { std.sys.Fs } fails { Error } {
+priv fn admit_rowid(
+    mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan,
+    split: Option<FilterSplit>, rowid: i64, must_exist: bool, start: u64, filters: [ExprId],
+    mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes,
+    mut tmp: std.bytes.Bytes, mut m: MatOut,
+) needs { std.sys.Fs } fails { Error } {
+    let src = table_ref_of(table)
+    let fast_paths = p.fast_paths
     let overflow: Option<TableCell> = {
         match seek_local_rowid(mut p, table.root, rowid)? {
             .Missing => {
@@ -712,8 +904,10 @@ priv fn admit_rowid(mut p: Pager, q: Query, t: TableRef, table: Table, sscan: So
                 return
             }
             .Local(payload) => {
-                if sscan.scan.need > 0 { rec_fill(payload, sscan.scan.need, mut b.rec)? }
-                admit_payload(q, t, table_ref_of(table), sscan, payload, rowid, b.rec, start, filters, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                admit_local_row(
+                    fast_paths, q, t, src, sscan, split, payload, rowid, start, filters,
+                    mut b.rec, mut tuple, mut cell_tmp, mut tmp, mut m,
+                )?
                 return
             }
             .Overflow(hit) => {
@@ -724,7 +918,10 @@ priv fn admit_rowid(mut p: Pager, q: Query, t: TableRef, table: Table, sscan: So
         }
     }
     if overflow is .Some(cell) {
-        admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+        admit_copied_cell(
+            mut p, q, t, table, sscan, split, cell, start, filters,
+            mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+        )?
     }
 }
 
@@ -836,14 +1033,21 @@ priv fn materialize_join_source(mut p: Pager, q: Query, t: TableRef, schema: Sch
     if access is .Empty { return (move rel, 0, true) }
     let b: ScanBuffers = scan_buffers(p)
     let cell_tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let split = build_filter_split(q, table, sscan, start, sscan.width, filters, [])?
     let m: MatOut = MatOut { rows: [], retained, added: 0, filtered: true }
     match access {
-        .Empty | .Materialized(_) => (),
+        .Empty | .Materialized => (),
         .RowidPoint(target) => {
-            admit_rowid(mut p, q, t, table, sscan, target, false, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+            admit_rowid(
+                mut p, q, t, table, sscan, split, target, false, start, filters,
+                mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+            )?
         }
         .RowidRange(range) => {
-            scan_rowid_materialize(mut p, q, t, table, sscan, range, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+            scan_rowid_materialize(
+                mut p, q, t, table, sscan, split, range, start, filters,
+                mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+            )?
         }
         .FullTable => {
             if table.without_rowid {
@@ -852,11 +1056,17 @@ priv fn materialize_join_source(mut p: Pager, q: Query, t: TableRef, schema: Sch
                 while ic.next(mut p, b"")? is .Some(j) {
                     let (_, found) = load_clustered_entry(mut p, mut ic, j, .None, b"", mut b, mut cpage)?
                     if found is .Some(cell) {
-                        admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                        admit_copied_cell(
+                            mut p, q, t, table, sscan, split, cell, start, filters,
+                            mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+                        )?
                     }
                 }
             } else {
-                scan_rowid_materialize(mut p, q, t, table, sscan, RowRange {}, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                scan_rowid_materialize(
+                    mut p, q, t, table, sscan, split, RowRange {}, start, filters,
+                    mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+                )?
             }
         }
         .IndexScan(plan, unique_eq, _) => {
@@ -869,19 +1079,28 @@ priv fn materialize_join_source(mut p: Pager, q: Query, t: TableRef, schema: Sch
                 match hit {
                     .Rowid(id) => {
                         cpage.pgno = 0
-                        admit_rowid(mut p, q, t, table, sscan, id, true, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                        admit_rowid(
+                            mut p, q, t, table, sscan, split, id, true, start, filters,
+                            mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+                        )?
                     }
                     .Clustered(j) => {
                         let (ord, found) = load_clustered_entry(mut p, mut ic, j, .Some(plan), lits, mut b, mut cpage)?
                         if ord is .Greater { break }
                         if ord is .Less { fail Error.Corrupt }
                         if found is .Some(cell) {
-                            admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                            admit_copied_cell(
+                                mut p, q, t, table, sscan, split, cell, start, filters,
+                                mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+                            )?
                         }
                     }
                     .PrimaryCell(cell) => {
                         cpage.pgno = 0
-                        admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                        admit_copied_cell(
+                            mut p, q, t, table, sscan, split, cell, start, filters,
+                            mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+                        )?
                     }
                 }
                 if unique_eq { break }
@@ -895,11 +1114,17 @@ priv fn materialize_join_source(mut p: Pager, q: Query, t: TableRef, schema: Sch
     (move rel, added, filtered)
 }
 
-priv fn scan_rowid_materialize(mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan, range: RowRange, start: u64, filters: [ExprId], mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes, mut m: MatOut) needs { std.sys.Fs } fails { Error } {
+priv fn scan_rowid_materialize(
+    mut p: Pager, q: Query, t: TableRef, table: Table, sscan: SourceScan,
+    split: Option<FilterSplit>, range: RowRange, start: u64, filters: [ExprId],
+    mut b: ScanBuffers, mut tuple: Tuple, mut cell_tmp: std.bytes.Bytes,
+    mut tmp: std.bytes.Bytes, mut m: MatOut,
+) needs { std.sys.Fs } fails { Error } {
     let c: TableCursor = TableCursor.open(p, table.root, false)
     c.range = range
     let src: TableRef = table_ref_of(table)
     let u: u64 = usable(p)
+    let fast_paths = p.fast_paths
     while next_leaf(mut c, mut p)? is .Some(leaf) {
         let count: u64 = leaf.layout.count
         let spill_at: u64 = count
@@ -910,8 +1135,10 @@ priv fn scan_rowid_materialize(mut p: Pager, q: Query, t: TableRef, table: Table
                 match c.local_cell(page, leaf.layout, i)? {
                     .Skip => (),
                     .Row(rowid, payload) => {
-                        if sscan.scan.need > 0 { rec_fill(payload, sscan.scan.need, mut b.rec)? }
-                        admit_payload(q, t, src, sscan, payload, rowid, b.rec, start, filters, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                        admit_local_row(
+                            fast_paths, q, t, src, sscan, split, payload, rowid, start, filters,
+                            mut b.rec, mut tuple, mut cell_tmp, mut tmp, mut m,
+                        )?
                     }
                     .Spilled => {
                         let cell: TableCell = table_leaf_cell(page, leaf.layout.cell(page, i)?, page.len)?
@@ -926,13 +1153,19 @@ priv fn scan_rowid_materialize(mut p: Pager, q: Query, t: TableRef, table: Table
             found
         }
         if spill_cell is .Some(first_cell) {
-            admit_copied_cell(mut p, q, t, table, sscan, first_cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+            admit_copied_cell(
+                mut p, q, t, table, sscan, split, first_cell, start, filters,
+                mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+            )?
             for i in (spill_at + 1)..count {
                 let page: [u8] = b.page.view_range(0, u)
                 let cell: TableCell = c.cell(page, leaf.layout, i)?
                 if cell.rowid < range.lo { continue }
                 if cell.rowid > range.hi { return }
-                admit_copied_cell(mut p, q, t, table, sscan, cell, start, filters, mut b, mut tuple, mut cell_tmp, mut tmp, mut m)?
+                admit_copied_cell(
+                    mut p, q, t, table, sscan, split, cell, start, filters,
+                    mut b, mut tuple, mut cell_tmp, mut tmp, mut m,
+                )?
             }
         }
     }

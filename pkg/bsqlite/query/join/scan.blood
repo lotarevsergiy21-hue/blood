@@ -566,19 +566,111 @@ priv fn join_next_step(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, 
     }
 }
 
-priv fn emit_outer_loaded(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
-    let sp0: StepPlan = steps[0]
-    if eval_filters(q, t, sp0.on_filters.view_of(), tuple, mut acc.tmp)? &&
-        eval_filters(q, t, sp0.post_filters.view_of(), tuple, mut acc.tmp)? {
-        if steps.len == 1 {
-            emit_join_row(mut p, q, t, tuple, mut acc, mut out)?
-        } else {
-            join_next(mut p, mut q, t, schema, env, ids, scans, steps, 1, mut tuple, mut probes, mut acc, mut out)?
-        }
+@inline
+priv fn outer_filters_pass(
+    q: Query, t: TableRef, sp0: StepPlan, tuple: Tuple, mut tmp: std.bytes.Bytes,
+) -> bool fails { Error } {
+    eval_filters(q, t, sp0.on_filters.view_of(), tuple, mut tmp)? &&
+        eval_filters(q, t, sp0.post_filters.view_of(), tuple, mut tmp)?
+}
+
+priv fn dispatch_outer_matched(
+    mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64],
+    scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>,
+    mut acc: Acc, mut out: Output,
+) needs { std.sys.Fs } fails { Error } {
+    if steps.len() == 1 {
+        emit_join_row(mut p, q, t, tuple, mut acc, mut out)?
+    } else {
+        join_next(
+            mut p, mut q, t, schema, env, ids, scans, steps, 1,
+            mut tuple, mut probes, mut acc, mut out,
+        )?
     }
 }
 
-priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan, range: RowRange, emit_lo: i64, init_last: Option<i64>, start: u64, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut walk: TableCursor, mut b: ScanBuffers, mut cell_tmp: std.bytes.Bytes, mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) needs { std.sys.Fs } fails { Error } {
+priv fn filter_load_copied_cell(
+    mut p: Pager, q: Query, t: TableRef, table: Table, sp: FilterSplit, sp0: StepPlan,
+    cell: TableCell, start: u64, mut b: ScanBuffers, mut tuple: Tuple,
+    mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    if cell.local == cell.total {
+        let payload = b.page.view_range(cell.payload_off, cell.payload_off + cell.local)
+        let src = table_ref_of(table)
+        let parsed_need: u64 = 0
+        load_local_scan(
+            p.fast_paths, src, sp.filter, payload, cell.rowid, start,
+            mut parsed_need, mut b.rec, mut tuple, mut cell_tmp,
+        )?
+        if !outer_filters_pass(q, t, sp0, tuple, mut tmp)? { return false }
+        load_local_scan(
+            p.fast_paths, src, sp.rest, payload, cell.rowid, start,
+            mut parsed_need, mut b.rec, mut tuple, mut cell_tmp,
+        )?
+        return true
+    }
+    load_cell_into_tuple(mut p, table, sp.filter, cell, start, mut b, mut tuple, mut cell_tmp)?
+    if !outer_filters_pass(q, t, sp0, tuple, mut tmp)? { return false }
+    load_cell_into_tuple(mut p, table, sp.rest, cell, start, mut b, mut tuple, mut cell_tmp)?
+    true
+}
+
+priv fn filter_load_rowid(
+    mut p: Pager, q: Query, t: TableRef, table: Table, sp: FilterSplit, sp0: StepPlan,
+    rowid: i64, start: u64, mut b: ScanBuffers, mut tuple: Tuple,
+    mut cell_tmp: std.bytes.Bytes, mut tmp: std.bytes.Bytes,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let src = table_ref_of(table)
+    let fast_paths = p.fast_paths
+    let overflow: Option<TableCell> = {
+        match seek_local_rowid(mut p, table.root, rowid)? {
+            .Missing => fail Error.Corrupt,
+            .Local(payload) => {
+                let parsed_need: u64 = 0
+                load_local_scan(
+                    fast_paths, src, sp.filter, payload, rowid, start,
+                    mut parsed_need, mut b.rec, mut tuple, mut cell_tmp,
+                )?
+                if !outer_filters_pass(q, t, sp0, tuple, mut tmp)? { return false }
+                load_local_scan(
+                    fast_paths, src, sp.rest, payload, rowid, start,
+                    mut parsed_need, mut b.rec, mut tuple, mut cell_tmp,
+                )?
+                return true
+            }
+            .Overflow(hit) => {
+                b.page.clear()
+                b.page.push_bytes(page_view(p, hit.ticket)?)
+                .Some(hit.cell)
+            }
+        }
+    }
+    let .Some(cell) = overflow else { return false }
+    filter_load_copied_cell(
+        mut p, q, t, table, sp, sp0, cell, start, mut b, mut tuple, mut cell_tmp, mut tmp,
+    )?
+}
+
+priv fn emit_outer_loaded(
+    mut p: Pager, mut q: Query, t: TableRef, schema: Schema, env: Scope, ids: [u64],
+    scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>,
+    mut acc: Acc, mut out: Output,
+) needs { std.sys.Fs } fails { Error } {
+    if outer_filters_pass(q, t, steps[0], tuple, mut acc.tmp)? {
+        dispatch_outer_matched(
+            mut p, mut q, t, schema, env, ids, scans, steps,
+            mut tuple, mut probes, mut acc, mut out,
+        )?
+    }
+}
+
+priv fn scan_rowid_outer(
+    mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan,
+    split: Option<FilterSplit>, range: RowRange, emit_lo: i64, init_last: Option<i64>,
+    start: u64, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan],
+    mut walk: TableCursor, mut b: ScanBuffers, mut cell_tmp: std.bytes.Bytes,
+    mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output,
+) needs { std.sys.Fs } fails { Error } {
     walk.pending.clear()
     walk.pending.push(PgNode { pgno: table.root, depth: 0 })
     walk.remaining = reachable_pages(p)
@@ -591,7 +683,9 @@ priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
     let u: u64 = usable(p)
     let bounded: bool = range.lo != std.i64.MIN || range.hi != std.i64.MAX || emit_lo != std.i64.MIN
     let sp0: StepPlan = steps[0]
-    let direct_next: bool = steps.len > 1 && sp0.on_filters.len() == 0 && sp0.post_filters.len() == 0
+    let direct_next = steps.len() > 1 &&
+        sp0.on_filters.len() == 0 && sp0.post_filters.len() == 0
+    let fast_paths = p.fast_paths
     while !acc.stopped {
         let .Some(h) = walk.next(mut p, mut b.page)? else { break }
         let page: [u8] = b.page.view_range(0, u)
@@ -603,12 +697,41 @@ priv fn scan_rowid_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema
                 if cell.rowid > range.hi { return }
             }
             tuple.bytes.clear()
-            if cell.local == cell.total {
-                let payload: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
-                if !(p.fast_paths && sscan.fast_load && load_local_fast(payload, cell.rowid, sscan, start, mut tuple)?) {
-                    if sscan.scan.need > 0 { rec_fill(payload, sscan.scan.need, mut b.rec)? }
-                    load_fields_into_tuple(src, sscan, payload, cell.rowid, b.rec, start, mut tuple, mut cell_tmp)?
+            if split is .Some(sp) {
+                if cell.local == cell.total {
+                    let payload = page[cell.payload_off..(cell.payload_off + cell.local)]
+                    let parsed_need: u64 = 0
+                    load_local_scan(
+                        fast_paths, src, sp.filter, payload, cell.rowid, start,
+                        mut parsed_need, mut b.rec, mut tuple, mut cell_tmp,
+                    )?
+                    if !outer_filters_pass(q, t, sp0, tuple, mut acc.tmp)? { continue }
+                    load_local_scan(
+                        fast_paths, src, sp.rest, payload, cell.rowid, start,
+                        mut parsed_need, mut b.rec, mut tuple, mut cell_tmp,
+                    )?
+                } else {
+                    load_cell_into_tuple(
+                        mut p, table, sp.filter, cell, start, mut b, mut tuple, mut cell_tmp,
+                    )?
+                    if !outer_filters_pass(q, t, sp0, tuple, mut acc.tmp)? { continue }
+                    load_cell_into_tuple(
+                        mut p, table, sp.rest, cell, start, mut b, mut tuple, mut cell_tmp,
+                    )?
                 }
+                dispatch_outer_matched(
+                    mut p, mut q, t, schema, env, ids, scans, steps,
+                    mut tuple, mut probes, mut acc, mut out,
+                )?
+                continue
+            }
+            if cell.local == cell.total {
+                let payload = page[cell.payload_off..(cell.payload_off + cell.local)]
+                let parsed_need: u64 = 0
+                load_local_scan(
+                    fast_paths, src, sscan, payload, cell.rowid, start,
+                    mut parsed_need, mut b.rec, mut tuple, mut cell_tmp,
+                )?
             } else {
                 load_cell_into_tuple(mut p, table, sscan, cell, start, mut b, mut tuple, mut cell_tmp)?
             }
@@ -627,11 +750,26 @@ priv enum OuterResume {
     At(i64, i64, Option<i64>),
 }
 
+@derive(Copy)
+priv enum FastOuterRow {
+    Ready,
+    Matched,
+    Skip,
+    Done,
+    FallbackSeek,
+    FallbackFull,
+}
+
 /// Zero-copy bounded rowid scan starting at `range.lo` using cached leaf
 /// layouts and `leaf_floor` lookup. Returns `.Done` when the entire range is
 /// finished (or `acc.stopped`), or `.At(seek_lo, emit_lo, init_last)` to finish
 /// via `TableCursor` while preserving cross-leaf ordering checks.
-priv fn scan_rowid_outer_fast(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan, range: RowRange, start: u64, env: Scope, ids: [u64], scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>, mut acc: Acc, mut out: Output) -> OuterResume needs { std.sys.Fs } fails { Error } {
+priv fn scan_rowid_outer_fast(
+    mut p: Pager, mut q: Query, t: TableRef, schema: Schema, table: Table, sscan: SourceScan,
+    split: Option<FilterSplit>, range: RowRange, start: u64, env: Scope, ids: [u64],
+    scans: [SourceScan], steps: [StepPlan], mut tuple: Tuple, mut probes: Vec<ProbeState>,
+    mut acc: Acc, mut out: Output,
+) -> OuterResume needs { std.sys.Fs } fails { Error } {
     let gen: u64 = tuple.memo_gen
     if gen == 0 { return .At(range.lo, range.lo, .None) }
     let u: u64 = tuple.usable
@@ -703,48 +841,84 @@ priv fn scan_rowid_outer_fast(mut p: Pager, mut q: Query, t: TableRef, schema: S
         }
         let idx: u64 = floor
         while idx < h.count && !acc.stopped {
-            let status: u8 = 0u8 // 0=ok, 1=done, 2=fallback(seek), 3=fallback(full)
+            let status: FastOuterRow = .Ready
             let got_rowid: i64 = 0
             {
                 if idx > floor && p.memo.gen != gen {
-                    status = 3u8
+                    status = .FallbackFull
                 } else if idx > floor && !slot_still_valid(p.pool, slot, pgno, inc, content) {
-                    status = 2u8
+                    status = .FallbackSeek
                 } else {
                     let page: [u8] = p.pool.slabs[slot.to_u64()].view_range(0, u)
                     match table_leaf_cell_fast(page, h, idx) {
-                        .None => { status = 2u8 }
+                        .None => { status = .FallbackSeek }
                         .Some(cell) => {
                             if cell.rowid > range.hi {
-                                status = 1u8
+                                status = .Done
                             } else if cell.rowid < cur_lo {
-                                status = 3u8
+                                status = .FallbackFull
                             } else {
                                 tuple.bytes.clear()
-                                let payload: [u8] = page[cell.payload_off..(cell.payload_off + cell.local)]
-                                if load_local_fast(payload, cell.rowid, sscan, start, mut tuple)? {
+                                let end = cell.payload_off + cell.local
+                                let payload = page[cell.payload_off..end]
+                                if split is .Some(sp) {
+                                    if !(sp.filter.fast_load && load_local_fast(
+                                        payload, cell.rowid, sp.filter, start, mut tuple,
+                                    )?) {
+                                        status = .FallbackSeek
+                                    } else if !outer_filters_pass(q, t, sp0, tuple, mut acc.tmp)? {
+                                        got_rowid = cell.rowid
+                                        status = .Skip
+                                    } else if sp.rest.fast_load && load_local_fast(
+                                        payload, cell.rowid, sp.rest, start, mut tuple,
+                                    )? {
+                                        got_rowid = cell.rowid
+                                        status = .Matched
+                                    } else {
+                                        status = .FallbackSeek
+                                    }
+                                } else if load_local_fast(
+                                    payload, cell.rowid, sscan, start, mut tuple,
+                                )? {
                                     got_rowid = cell.rowid
                                 } else {
-                                    status = 2u8
+                                    status = .FallbackSeek
                                 }
                             }
                         }
                     }
                 }
             }
-            if status == 1u8 { return .Done }
-            if status == 2u8 {
-                if bounds.hi >= range.hi {
-                    let init_last: Option<i64> = if has_prev { .Some(prev_last) } else { .None }
-                    return .At(cur_lo, cur_lo, init_last)
+            match status {
+                .Done => return .Done,
+                .FallbackSeek => {
+                    if bounds.hi >= range.hi {
+                        let init_last: Option<i64> = if has_prev { .Some(prev_last) } else { .None }
+                        return .At(cur_lo, cur_lo, init_last)
+                    }
+                    return .At(range.lo, cur_lo, .None)
                 }
-                return .At(range.lo, cur_lo, .None)
-            }
-            if status == 3u8 { return .At(range.lo, cur_lo, .None) }
-            if direct_next {
-                join_next(mut p, mut q, t, schema, env, ids, scans, steps, 1, mut tuple, mut probes, mut acc, mut out)?
-            } else {
-                emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
+                .FallbackFull => return .At(range.lo, cur_lo, .None),
+                .Skip => (),
+                .Matched => {
+                    dispatch_outer_matched(
+                        mut p, mut q, t, schema, env, ids, scans, steps,
+                        mut tuple, mut probes, mut acc, mut out,
+                    )?
+                }
+                .Ready => {
+                    if direct_next {
+                        join_next(
+                            mut p, mut q, t, schema, env, ids, scans, steps, 1,
+                            mut tuple, mut probes, mut acc, mut out,
+                        )?
+                    } else {
+                        emit_outer_loaded(
+                            mut p, mut q, t, schema, env, ids, scans, steps,
+                            mut tuple, mut probes, mut acc, mut out,
+                        )?
+                    }
+                }
             }
             if got_rowid == range.hi || got_rowid == std.i64.MAX { return .Done }
             cur_lo = got_rowid + 1
@@ -770,7 +944,15 @@ priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, tabl
     if cur_access is .Empty { return }
     let resume_emit: i64 = std.i64.MIN
     let resume_last: Option<i64> = .None
-    let start: u64 = steps[0].start
+    let sp0 = steps[0]
+    let start: u64 = sp0.start
+    let split: Option<FilterSplit> = match cur_access {
+        .Empty | .Materialized | .RowidPoint => .None,
+        .RowidRange | .FullTable | .IndexScan => build_filter_split(
+            q, table, sscan, start, sscan.width,
+            sp0.on_filters.view_of(), sp0.post_filters.view_of(),
+        )?,
+    }
     // `join_next` indexes `probes` starting at `k = 1`, so slot 0 holds reusable outer cursor scratch.
     let has_ps0: bool = probes.len() > 0
     if has_ps0 && p.fast_paths {
@@ -784,7 +966,10 @@ priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, tabl
             }
             .RowidRange(range) if sscan.fast_load && !table.without_rowid && range.lo <= range.hi &&
                 (range.lo != std.i64.MIN || range.hi != std.i64.MAX) => {
-                match scan_rowid_outer_fast(mut p, mut q, t, schema, table, sscan, range, start, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)? {
+                match scan_rowid_outer_fast(
+                    mut p, mut q, t, schema, table, sscan, split, range, start,
+                    env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out,
+                )? {
                     .Done => return
                     .At(seek_lo, emit_lo, init_last) => {
                         cur_access = .RowidRange(RowRange { lo: seek_lo, hi: range.hi })
@@ -838,7 +1023,11 @@ priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, tabl
         }
         .RowidRange(range) => {
             ps0.cpage.pgno = 0
-            scan_rowid_outer(mut p, mut q, t, schema, table, sscan, range, resume_emit, resume_last, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp, mut tuple, mut probes, mut acc, mut out)?
+            scan_rowid_outer(
+                mut p, mut q, t, schema, table, sscan, split, range, resume_emit, resume_last,
+                start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp,
+                mut tuple, mut probes, mut acc, mut out,
+            )?
         }
         .FullTable => {
             if table.without_rowid {
@@ -846,12 +1035,31 @@ priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, tabl
                 while !acc.stopped {
                     let .Some(j) = ps0.ic.next(mut p, b"")? else { break }
                     tuple.bytes.clear()
+                    if split is .Some(sp) {
+                        let (_, found) = load_clustered_entry(
+                            mut p, mut ps0.ic, j, .None, b"", mut ps0.buf, mut ps0.cpage,
+                        )?
+                        if found is .Some(cell) && filter_load_copied_cell(
+                            mut p, q, t, table, sp, sp0, cell, start,
+                            mut ps0.buf, mut tuple, mut ps0.cell_tmp, mut acc.tmp,
+                        )? {
+                            dispatch_outer_matched(
+                                mut p, mut q, t, schema, env, ids, scans, steps,
+                                mut tuple, mut probes, mut acc, mut out,
+                            )?
+                        }
+                        continue
+                    }
                     let _ = load_clustered_local(mut p, mut ps0.ic, j, .None, b"", table, sscan, start, mut ps0.buf, mut ps0.cpage, mut tuple, mut ps0.cell_tmp)?
                     emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
                 }
             } else {
                 ps0.cpage.pgno = 0
-                scan_rowid_outer(mut p, mut q, t, schema, table, sscan, RowRange {}, std.i64.MIN, .None, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp, mut tuple, mut probes, mut acc, mut out)?
+                scan_rowid_outer(
+                    mut p, mut q, t, schema, table, sscan, split, RowRange {}, std.i64.MIN,
+                    .None, start, env, ids, scans, steps, mut walk, mut ps0.buf, mut ps0.cell_tmp,
+                    mut tuple, mut probes, mut acc, mut out,
+                )?
             }
         }
         .IndexScan(plan, unique_eq, _) => {
@@ -861,6 +1069,51 @@ priv fn join_outer(mut p: Pager, mut q: Query, t: TableRef, schema: Schema, tabl
             ps0.ic.reopen(p, plan.root, .Some(plan), true, 0)
             while !acc.stopped {
                 tuple.bytes.clear()
+                if split is .Some(sp) {
+                    if plan.tail is .Primary { ps0.cpage.pgno = 0 }
+                    let .Some(hit) = next_index_hit(
+                        mut p, mut ps0.ic, plan, lits, table, primary, slots.view_of(),
+                        mut ps0.target, mut ps0.buf,
+                    )? else { break }
+                    let matched = match hit {
+                        .Rowid(id) => {
+                            ps0.cpage.pgno = 0
+                            filter_load_rowid(
+                                mut p, q, t, table, sp, sp0, id, start,
+                                mut ps0.buf, mut tuple, mut ps0.cell_tmp, mut acc.tmp,
+                            )?
+                        }
+                        .Clustered(j) => {
+                            let (ord, found) = load_clustered_entry(
+                                mut p, mut ps0.ic, j, .Some(plan), lits,
+                                mut ps0.buf, mut ps0.cpage,
+                            )?
+                            if ord is .Greater { break }
+                            if ord is .Less { fail Error.Corrupt }
+                            if found is .Some(cell) {
+                                filter_load_copied_cell(
+                                    mut p, q, t, table, sp, sp0, cell, start,
+                                    mut ps0.buf, mut tuple, mut ps0.cell_tmp, mut acc.tmp,
+                                )?
+                            } else { false }
+                        }
+                        .PrimaryCell(cell) => {
+                            ps0.cpage.pgno = 0
+                            filter_load_copied_cell(
+                                mut p, q, t, table, sp, sp0, cell, start,
+                                mut ps0.buf, mut tuple, mut ps0.cell_tmp, mut acc.tmp,
+                            )?
+                        }
+                    }
+                    if matched {
+                        dispatch_outer_matched(
+                            mut p, mut q, t, schema, env, ids, scans, steps,
+                            mut tuple, mut probes, mut acc, mut out,
+                        )?
+                    }
+                    if unique_eq { break }
+                    continue
+                }
                 if !step_index_to_tuple(mut p, mut ps0.ic, plan, lits, table, sscan, start, primary, slots.view_of(), mut ps0.target, mut ps0.buf, mut ps0.cpage, mut tuple, mut ps0.cell_tmp)? { break }
                 emit_outer_loaded(mut p, mut q, t, schema, env, ids, scans, steps, mut tuple, mut probes, mut acc, mut out)?
                 if unique_eq { break }

@@ -1,0 +1,354 @@
+namespace bsqlite
+
+priv fn join_filter_text(s: str) -> OwnedVal {
+    let raw: [u8] = s
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len())
+    for ch in raw { bytes.push(ch) }
+    .Text(move bytes)
+}
+
+priv fn join_filter_repeated(ch: u8, count: u64) -> OwnedVal {
+    .Text(Vec.filled(count, ch))
+}
+
+priv fn join_filter_loaded_pages(db: Database) -> u64 {
+    let count: u64 = 0
+    for frame in db.session.pager.pool.frames {
+        if frame is .Some { count += 1 }
+    }
+    count
+}
+
+priv fn join_filter_render(rs: RowSet) -> str {
+    let out = std.bytes.Bytes.new()
+    for row in rs.rows {
+        for i in 0..row.vals.len() {
+            if i > 0 { out.push_str("|") }
+            match row.vals[i] {
+                .Null => out.push_str("NULL"),
+                .Int(v) => out.push_str("$v"),
+                .Real(v) => out.push_str("$v"),
+                .Text(b) => out.push_bytes(b.view_of()),
+                .Blob(b) => out.push_str("blob:${b.len()}"),
+            }
+        }
+        out.push_str("\n")
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+test "join filter split skips non-filter columns and preserves LEFT JOIN null padding" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_filter_left.db", "")?
+        defer Database.close(move db)
+        let ddl = """
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY,
+                num REAL,
+                ref_id INTEGER,
+                opt_id INTEGER,
+                cat TEXT,
+                note TEXT,
+                extra TEXT
+            );
+            CREATE INDEX items_by_ref ON items (ref_id);
+            CREATE TABLE refs (id INTEGER PRIMARY KEY, label TEXT);
+            CREATE TABLE opts (id INTEGER PRIMARY KEY, title TEXT);
+            """
+        let _ = db.exec(ddl)?
+        let _ = db.exec("INSERT INTO refs VALUES (1, 'r1'), (2, 'r2');")?
+        let _ = db.exec("INSERT INTO opts VALUES (10, 'o10');")?
+        let _ = db.exec_params(
+            "INSERT INTO items VALUES (1, 1.0, 1, 10, 'A', ?, ?)",
+            [join_filter_repeated('a', 120), join_filter_text("e1")],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO items VALUES (2, 12.5, 2, 99, 'B', ?, ?)",
+            [join_filter_text("second-note"), join_filter_text("e2")],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO items VALUES (3, 12.5, 1, NULL, 'C', ?, ?)",
+            [join_filter_text("third-note"), join_filter_text("e3")],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO items VALUES (4, NULL, 1, 10, 'D', ?, ?)",
+            [join_filter_text("null-num"), join_filter_text("e4")],
+        )?
+        let sql_none = """
+            SELECT i.id, i.cat, i.note, i.extra, r.label, o.title
+            FROM items i
+            JOIN refs r ON r.id = i.ref_id
+            LEFT JOIN opts o ON o.id = i.opt_id
+            WHERE i.num = -1
+            """
+        assert db.query(sql_none)?.rows.len() == 0
+
+        let sql_hit = """
+            SELECT i.id, i.cat, i.note, i.extra, r.label, o.title
+            FROM items i
+            JOIN refs r ON r.id = i.ref_id
+            LEFT JOIN opts o ON o.id = i.opt_id
+            WHERE i.num = 12.5
+            ORDER BY i.id
+            """
+        let got = join_filter_render(db.query(sql_hit)?)
+        assert got == "2|B|second-note|e2|r2|NULL\n3|C|third-note|e3|r1|NULL\n"
+
+        // Bounded RowidRange with multi-byte TEXT (>57 bytes) in rest column,
+        // IPK-only filter, and constant predicates.
+        let sql_range = """
+            SELECT i.id, i.note
+            FROM items i
+            LEFT JOIN refs r ON r.id = i.ref_id
+            WHERE i.id BETWEEN 1 AND 3 AND i.num = 1.0
+            """
+        let r_range = db.query(sql_range)?
+        assert r_range.rows.len() == 1
+        assert r_range.rows[0].vals[1] is .Text(nt) && nt.len() == 120
+
+        let sql_ipk = """
+            SELECT i.id, i.cat
+            FROM items i
+            LEFT JOIN refs r ON r.id = i.ref_id
+            WHERE i.id BETWEEN 1 AND 3 AND i.id != 2
+            ORDER BY i.id
+            """
+        assert join_filter_render(db.query(sql_ipk)?) == "1|A\n3|C\n"
+
+        let sql_const_f = """
+            SELECT i.id, i.cat
+            FROM items i
+            LEFT JOIN refs r ON r.id = i.ref_id
+            WHERE i.id BETWEEN 1 AND 3 AND 1 = 0
+            """
+        assert db.query(sql_const_f)?.rows.len() == 0
+
+        let sql_const_t = """
+            SELECT i.id, i.cat
+            FROM items i
+            LEFT JOIN refs r ON r.id = i.ref_id
+            WHERE i.id BETWEEN 1 AND 2 AND 1 = 1
+            ORDER BY i.id
+            """
+        assert join_filter_render(db.query(sql_const_t)?) == "1|A\n2|B\n"
+
+        // Non-covering outer index scan with residual filter on another column.
+        let sql_idx = """
+            SELECT i.id, i.cat, i.extra, r.label
+            FROM items i
+            LEFT JOIN refs r ON r.id = i.ref_id
+            WHERE i.ref_id = 1 AND i.num = 12.5
+            """
+        assert join_filter_render(db.query(sql_idx)?) == "3|C|e3|r1\n"
+    }
+}
+
+test "join filter split avoids reading overflow pages for rejected rows" {
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/join_filter_overflow.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("PRAGMA page_size = 1024;")?
+            let ddl = """
+                CREATE TABLE big (
+                    id INTEGER PRIMARY KEY,
+                    tag INTEGER,
+                    ref_id INTEGER,
+                    body TEXT
+                );
+                CREATE TABLE refs (id INTEGER PRIMARY KEY, name TEXT);
+                INSERT INTO refs VALUES (1, 'ok');
+                """
+            let _ = db.exec(ddl)?
+            let payload = join_filter_repeated('x', 8000)
+            let _ = db.exec("BEGIN")?
+            for i in 1i64..41 {
+                let tag: i64 = if i == 25 { 7 } else { 1 }
+                let _ = db.exec_params(
+                    "INSERT INTO big VALUES (?, ?, 1, ?)",
+                    [.Int(i), .Int(tag), payload.clone()],
+                )?
+            }
+            let _ = db.exec("COMMIT")?
+        }
+        // Outer scan: 40 rows x ~8 overflow pages each = ~320 overflow pages.
+        {
+            let rd = Database.open("/join_filter_overflow.db")?
+            defer Database.close(move rd)
+            let sql_none = """
+                SELECT b.id, b.body, r.name
+                FROM big b
+                LEFT JOIN refs r ON r.id = b.ref_id
+                WHERE b.tag = 999
+                """
+            let r0 = rd.query(sql_none)?
+            let loaded_none = join_filter_loaded_pages(rd)
+            assert r0.rows.len() == 0
+            assert rd.session.pager.pool.ceiling.to_u64() >= 400
+            assert loaded_none < 120
+            let sql_hit = """
+                SELECT b.id, b.tag, r.name, b.body
+                FROM big b
+                LEFT JOIN refs r ON r.id = b.ref_id
+                WHERE b.tag = 7
+                """
+            let r1 = rd.query(sql_hit)?
+            let loaded_hit = join_filter_loaded_pages(rd)
+            assert r1.rows.len() == 1
+            assert r1.rows[0].vals[0] is .Int(id) && id == 25
+            assert r1.rows[0].vals[3] is .Text(txt) && txt.len() == 8000
+            assert loaded_hit > loaded_none
+            assert loaded_hit < 140
+        }
+        // Materialized right side of a LEFT JOIN with single-table ON filter.
+        {
+            let rd = Database.open("/join_filter_overflow.db")?
+            defer Database.close(move rd)
+            let sql_mat = """
+                SELECT r.name, b.id, b.body
+                FROM refs r
+                LEFT JOIN big b ON b.ref_id = r.id AND b.tag = 999
+                """
+            let rm = rd.query(sql_mat)?
+            let loaded_mat = join_filter_loaded_pages(rd)
+            assert rm.rows.len() == 1
+            assert rm.rows[0].vals[1] is .Null
+            assert rd.session.pager.pool.ceiling.to_u64() >= 400
+            assert loaded_mat < 120
+        }
+    }
+}
+
+test "join filter split handles defaults, virtual columns, WITHOUT ROWID, and materialized side" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_filter_misc.db", "")?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE base (id INTEGER PRIMARY KEY, k INTEGER, v TEXT);")?
+        let _ = db.exec("INSERT INTO base VALUES (1, 10, 'old');")?
+        let _ = db.exec("ALTER TABLE base ADD COLUMN added TEXT DEFAULT 'dflt';")?
+        let _ = db.exec("INSERT INTO base VALUES (2, 20, 'new', 'custom');")?
+        let _ = db.exec("CREATE TABLE side (id INTEGER PRIMARY KEY, k INTEGER, tag TEXT);")?
+        let _ = db.exec("INSERT INTO side VALUES (1, 10, 's1'), (2, 20, 's2');")?
+        let sql_dflt = """
+            SELECT b.id, b.added, s.tag
+            FROM base b
+            JOIN side s ON s.k = b.k
+            WHERE b.k = 10
+            """
+        assert join_filter_render(db.query(sql_dflt)?) == "1|dflt|s1\n"
+
+        // Short record in bounded RowidRange where sp.filter fits and sp.rest uses default.
+        let sql_dflt_rng = """
+            SELECT b.id, b.added
+            FROM base b
+            LEFT JOIN side s ON s.id = b.id
+            WHERE b.id BETWEEN 1 AND 2 AND b.k = 10
+            """
+        assert join_filter_render(db.query(sql_dflt_rng)?) == "1|dflt\n"
+
+        let vddl = """
+            CREATE TABLE vtab (
+                id INTEGER PRIMARY KEY,
+                a INTEGER,
+                b INTEGER,
+                s INTEGER GENERATED ALWAYS AS (a + b) VIRTUAL,
+                txt TEXT
+            );
+            INSERT INTO vtab (id, a, b, txt) VALUES (1, 2, 3, 'five'), (2, 4, 6, 'ten');
+            """
+        let _ = db.exec(vddl)?
+        let sql_v1 = """
+            SELECT v.id, v.txt
+            FROM vtab v
+            LEFT JOIN side s ON s.id = v.id
+            WHERE v.s = 10
+            """
+        assert join_filter_render(db.query(sql_v1)?) == "2|ten\n"
+        let sql_v2 = """
+            SELECT v.id, v.s, v.txt
+            FROM vtab v
+            LEFT JOIN side s ON s.id = v.id
+            WHERE v.a = 2
+            """
+        assert join_filter_render(db.query(sql_v2)?) == "1|5|five\n"
+
+        let wrddl = """
+            CREATE TABLE wr (k TEXT PRIMARY KEY, n INTEGER, payload TEXT) WITHOUT ROWID;
+            INSERT INTO wr VALUES ('a', 1, 'pa'), ('b', 2, 'pb'), ('c', 2, 'pc');
+            CREATE TABLE lk (k TEXT PRIMARY KEY, val TEXT) WITHOUT ROWID;
+            INSERT INTO lk VALUES ('a', 'va'), ('b', 'vb');
+            """
+        let _ = db.exec(wrddl)?
+        let sql_wr = """
+            SELECT w.k, w.payload, l.val
+            FROM wr w
+            LEFT JOIN lk l ON l.k = w.k
+            WHERE w.n = 2
+            ORDER BY w.k
+            """
+        assert join_filter_render(db.query(sql_wr)?) == "b|pb|vb\nc|pc|NULL\n"
+
+        let rddl = """
+            CREATE TABLE rmat (id INTEGER, keep INTEGER, c1 TEXT, c2 TEXT);
+            INSERT INTO rmat VALUES (1, 0, 'skip', 's'), (1, 1, 'yes', 'y'), (2, 0, 'no', 'n');
+            """
+        let _ = db.exec(rddl)?
+        let sql_mat = """
+            SELECT s.id, r.c1, r.c2
+            FROM side s
+            LEFT JOIN rmat r ON r.id = s.id AND r.keep = 1
+            ORDER BY s.id
+            """
+        assert join_filter_render(db.query(sql_mat)?) == "1|yes|y\n2|NULL|NULL\n"
+    }
+}
+
+test "join filter split matches fast and slow paths on real values including negatives" {
+    provide { std.sys.MemFs } {
+        let db = Database.open_writer("/join_filter_parity.db", "")?
+        defer Database.close(move db)
+        let ddl = """
+            CREATE TABLE lhs (
+                id INTEGER PRIMARY KEY,
+                x REAL,
+                a TEXT,
+                b TEXT,
+                c TEXT,
+                d TEXT,
+                e TEXT
+            );
+            CREATE TABLE rhs (id INTEGER PRIMARY KEY, label TEXT);
+            INSERT INTO rhs VALUES (1, 'one'), (2, 'two'), (4, 'four');
+            """
+        let _ = db.exec(ddl)?
+        let _ = db.exec_params(
+            "INSERT INTO lhs VALUES (1, ?, 'a1', 'b1', 'c1', 'd1', 'e1')",
+            [.Real(1.5)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO lhs VALUES (2, ?, 'a2', 'b2', 'c2', 'd2', 'e2')",
+            [.Real(-0.0)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO lhs VALUES (3, ?, 'a3', 'b3', 'c3', 'd3', 'e3')",
+            [.Real(1.0)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO lhs VALUES (4, ?, 'a4', 'b4', 'c4', 'd4', 'e4')",
+            [.Real(-1.5)],
+        )?
+        let sql = """
+            SELECT l.id, l.x, l.a, l.b, l.c, l.d, l.e, r.label
+            FROM lhs l
+            LEFT JOIN rhs r ON r.id = l.id
+            WHERE l.x IN (0.0, 1.5, -1.5)
+            ORDER BY l.id
+            """
+        let fast_rs = db.query(sql)?
+        assert fast_rs.rows.len() == 3
+        let fast = join_filter_render(fast_rs)
+        db.session.pager.fast_paths = false
+        let slow = join_filter_render(db.query(sql)?)
+        assert fast == slow
+    }
+}
