@@ -4206,3 +4206,95 @@ test "lsp_backend: cross-file go-to-definition maps open target span forward on 
     }
 }
 
+test "lsp_backend: go-to-definition skips comments and newlines in multiline declaration headers" {
+    // Unit checks on `lsp_find_selection_span` across comments, newlines, delimiters, and kinds.
+    let with_comment = "pub fn // target\n    target() -> u64 { 42 }\n"
+    let item_sp = blood.lsp.ByteSpan.new(10, 10 + with_comment.len())
+    let want_c = lt_find_byte(with_comment, "target()")
+    assert lsp_find_selection_span(with_comment, 10, "target", item_sp)
+        == blood.lsp.ByteSpan.new(10 + want_c, 10 + want_c + 6)
+
+    let plain_multi = "pub fn\n    target() -> u64 { 42 }\n"
+    let want_p = lt_find_byte(plain_multi, "target()")
+    assert lsp_find_selection_span(plain_multi, 0, "target", blood.lsp.ByteSpan.new(0, 40))
+        == blood.lsp.ByteSpan.new(want_p, want_p + 6)
+
+    let delim_in_comment = "pub fn // target ( { : < = ;\n    /* target */\n    target() {}\n"
+    let want_d = lt_find_byte(delim_in_comment, "target()")
+    assert lsp_find_selection_span(delim_in_comment, 0, "target", blood.lsp.ByteSpan.new(0, 80))
+        == blood.lsp.ByteSpan.new(want_d, want_d + 6)
+
+    let method_multi = "pub fn Point // target\n    .target() -> u64 { 1 }\n"
+    let want_m = lt_find_byte(method_multi, ".target()") + 1
+    assert lsp_find_selection_span(method_multi, 0, "target", blood.lsp.ByteSpan.new(0, 60))
+        == blood.lsp.ByteSpan.new(want_m, want_m + 6)
+    let want_dm_lo = lt_find_byte(method_multi, "Point")
+    assert lsp_find_selection_span(method_multi, 0, "Point.target", blood.lsp.ByteSpan.new(0, 60))
+        == blood.lsp.ByteSpan.new(want_dm_lo, want_m + 6)
+
+    let dotted = "pub fn std.Vec.filled() -> u64 { 0 }\n"
+    let want_vf = lt_find_byte(dotted, "Vec.filled")
+    assert lsp_find_selection_span(dotted, 0, "Vec.filled", blood.lsp.ByteSpan.new(0, 50))
+        == blood.lsp.ByteSpan.new(want_vf, want_vf + 10)
+
+    let struct_multi = "pub struct // Box\n    Box<T> { v: T }\n"
+    let want_s = lt_find_byte(struct_multi, "Box<T>")
+    assert lsp_find_selection_span(struct_multi, 0, "Box", blood.lsp.ByteSpan.new(0, 50))
+        == blood.lsp.ByteSpan.new(want_s, want_s + 3)
+
+    let type_multi = "pub type // Alias\n    Alias = u8\n"
+    let want_t = lt_find_byte(type_multi, "Alias =")
+    assert lsp_find_selection_span(type_multi, 0, "Alias", blood.lsp.ByteSpan.new(0, 50))
+        == blood.lsp.ByteSpan.new(want_t, want_t + 5)
+
+    // A matching word only inside a comment must never be selected.
+    let comment_only = "pub fn // target\n    other() -> u64 { 1 }\n"
+    assert lsp_find_selection_span(comment_only, 0, "target", blood.lsp.ByteSpan.new(0, 50))
+        == blood.lsp.ByteSpan.new(0, 16)
+
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-multiline-decl")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/probe"
+        std.os.mkdir_all(root)?
+        lt_put("$root/package.blood", "Package { name: \"probe\" }\n")?
+
+        let src = std.text.join([
+            "pub fn // target",
+            "    target() -> u64 { 42 }",
+            "pub fn",
+            "    plain() -> u64 { 7 }",
+            "pub fn caller() -> u64 { target() + plain() }",
+            "",
+        ], "\n")
+        lt_put("$root/main.blood", src)?
+
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let main_uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(
+            mut be,
+            .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 },
+        )
+        let _ = lsp_backend_handle(
+            mut be,
+            .DidOpen { doc: lt_doc(main_uri.clone(), 1, src.clone()) },
+        )
+
+        let target_def = lt_find_byte(src, "    target()") + 4
+        let target_call = lt_find_byte(src, "target() +")
+        lt_assert_loc_at(
+            lt_def_at(mut be, main_uri, 1, src, target_call),
+            main_uri, src, target_def, 6,
+        )
+
+        let plain_def = lt_find_byte(src, "    plain()") + 4
+        let plain_call = lt_find_byte(src, "+ plain()") + 2
+        lt_assert_loc_at(
+            lt_def_at(mut be, main_uri, 1, src, plain_call),
+            main_uri, src, plain_def, 5,
+        )
+    }
+}

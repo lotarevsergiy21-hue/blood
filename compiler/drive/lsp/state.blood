@@ -303,60 +303,138 @@ priv fn lsp_find_last_ident(raw: [u8], needle: [u8], lo: u64, hi: u64) -> Option
     found
 }
 
-/// Locates `label` as a whole identifier on the first non-doc, non-comment, non-attribute
-/// declaration header of `stripped` (handling inline `@attr pub fn ...` and `/* ... */`),
-/// returning its absolute file `ByteSpan`.
-priv fn lsp_find_selection_span(stripped: str, item_file_lo: u64, label: str, item_span: blood.lsp.ByteSpan) -> blood.lsp.ByteSpan {
-    let raw = std.bytes.of_str(stripped)
-    let n = raw.len()
-    let p: u64 = 0u64
-    while p < n {
+@derive(Copy)
+priv enum LspHeaderScan {
+    BeforeDelim
+    ToLimit
+}
+
+/// Matches a single or dot-separated identifier `needle` (such as `target` or `Item.get`)
+/// starting at `pos`, allowing whitespace and comments around each `.` separator.
+priv fn lsp_match_dotted_ident(
+    raw: [u8],
+    pos: u64,
+    limit: u64,
+    needle: [u8],
+) -> Option<blood.lsp.ByteSpan> {
+    let m = needle.len()
+    let p = pos
+    let ni: u64 = 0
+    let first_lo = pos
+    while ni <= m {
+        let seg_lo = ni
+        while ni < m && needle[ni] != '.' { ni += 1 }
+        let seg_len = ni - seg_lo
+        if seg_len == 0 { return .None }
+        let id_sp = lsp_nav_read_ident_span(raw, p, limit) ?? return .None
+        let has_raw = id_sp.lo + 2 <= id_sp.hi && raw[id_sp.lo] == 'r' && raw[id_sp.lo + 1] == '#'
+        let tok_lo = if has_raw { id_sp.lo + 2 } else { id_sp.lo }
+        if id_sp.hi - tok_lo != seg_len { return .None }
+        for j in 0..seg_len {
+            if raw[tok_lo + j] != needle[seg_lo + j] { return .None }
+        }
+        if seg_lo == 0 { first_lo = id_sp.lo }
+        if ni == m { return .Some(blood.lsp.ByteSpan.new(first_lo, id_sp.hi)) }
+        ni += 1
+        p = lsp_nav_skip_ws_comments(raw, id_sp.hi, limit)
+        if p >= limit || raw[p] != '.' { return .None }
+        p = lsp_nav_skip_ws_comments(raw, p + 1, limit)
+    }
+    .None
+}
+
+/// Scans `raw[start..limit]` for the last whole-identifier (or dotted identifier) matching
+/// `needle`, skipping whitespace, newlines, comments, attributes, and quoted literals. In
+/// `.BeforeDelim` mode stops at the first `(`, `{`, `:`, `<`, `=`, or `;`.
+priv fn lsp_find_header_ident(
+    raw: [u8],
+    needle: [u8],
+    start: u64,
+    limit: u64,
+    mode: LspHeaderScan,
+) -> Option<blood.lsp.ByteSpan> {
+    let found: Option<blood.lsp.ByteSpan> = .None
+    let p = start
+    while p < limit {
+        p = lsp_nav_skip_ws_comments(raw, p, limit)
+        if p >= limit { break }
         let b = raw[p]
-        if lsp_is_hspace(b) || b == 10u8 {
-            p += 1u64
-        } else if p + 1u64 < n && b == 47u8 && raw[p + 1u64] == 47u8 {
-            p += 2u64
-            while p < n && raw[p] != 10u8 { p += 1u64 }
-        } else if p + 1u64 < n && b == 47u8 && raw[p + 1u64] == 42u8 {
-            p += 2u64
-            let depth: u64 = 1u64
-            while p + 1u64 < n && depth > 0u64 {
-                if raw[p] == 47u8 && raw[p + 1u64] == 42u8 { depth += 1u64; p += 2u64 }
-                else if raw[p] == 42u8 && raw[p + 1u64] == 47u8 { depth -= 1u64; p += 2u64 }
-                else { p += 1u64 }
+        if b == '@' {
+            p = lsp_skip_attr(raw, p, limit)
+        } else if b == '"' {
+            p += 1
+            let esc = false
+            while p < limit {
+                let c = raw[p]
+                p += 1
+                if esc { esc = false }
+                else if c == '\\' { esc = true }
+                else if c == '"' { break }
             }
-        } else if b == 64u8 {
-            p = lsp_skip_attr(raw.view_of(), p, n)
+        } else if b == '\'' {
+            p += 1
+            let esc = false
+            while p < limit {
+                let c = raw[p]
+                p += 1
+                if esc { esc = false }
+                else if c == '\\' { esc = true }
+                else if c == '\'' || c == '\n' { break }
+            }
+        } else if mode is .BeforeDelim
+            && (b == '(' || b == '{' || b == ':' || b == '<' || b == '=' || b == ';')
+        {
+            break
+        } else if lsp_nav_read_ident_span(raw, p, limit) is .Some(id_sp) {
+            if lsp_match_dotted_ident(raw, p, limit, needle) is .Some(matched) {
+                found = .Some(matched)
+            }
+            p = id_sp.hi
+        } else {
+            p += 1
+        }
+    }
+    found
+}
+
+/// Locates `label` as a whole identifier in the declaration header of `stripped` (skipping
+/// leading docs, comments, and attributes, plus whitespace and comments inside multiline headers),
+/// returning its absolute file `ByteSpan`.
+priv fn lsp_find_selection_span(
+    stripped: str,
+    item_file_lo: u64,
+    label: str,
+    item_span: blood.lsp.ByteSpan,
+) -> blood.lsp.ByteSpan {
+    let raw = std.bytes.of_str(stripped)
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    let p: u64 = 0
+    while p < n {
+        p = lsp_nav_skip_ws_comments(bytes, p, n)
+        if p < n && bytes[p] == '@' {
+            p = lsp_skip_attr(bytes, p, n)
         } else {
             break
         }
     }
     let sig_lo = p
     let sig_hi = p
-    while sig_hi < n && raw[sig_hi] != 10u8 { sig_hi += 1u64 }
+    while sig_hi < n && bytes[sig_hi] != '\n' { sig_hi += 1 }
     let needle = std.bytes.of_str(label)
-    if needle.len() > 0u64 && sig_hi > sig_lo {
-        // Prefer the last whole-identifier match before `(` / `{` / `:` / `<` so `pub fn answer()`
-        // and `pub fn Point.x()` select `answer` / `x`; widen to the full line if not found there.
-        let header_end = sig_hi
-        let k = sig_lo
-        while k < sig_hi {
-            let b = raw[k]
-            if b == 40u8 || b == 123u8 || b == 58u8 || b == 60u8 {
-                header_end = k
-                break
+    let nbytes = needle.view_of()
+    if nbytes.len() > 0 && sig_lo < n {
+        // Prefer the last match before a header delimiter across multiline headers so
+        // `pub fn // target\n target()` and `pub fn Point.x()` select `target` / `Point.x`; widen
+        // to the first line (still skipping comments) if not found there.
+        let found: Option<blood.lsp.ByteSpan> =
+            match lsp_find_header_ident(bytes, nbytes, sig_lo, n, .BeforeDelim) {
+                .Some(id_sp) => .Some(id_sp)
+                .None => lsp_find_header_ident(bytes, nbytes, sig_lo, sig_hi, .ToLimit)
             }
-            k += 1u64
-        }
-        let found: Option<u64> = match lsp_find_last_ident(raw.view_of(), needle.view_of(), sig_lo, header_end) {
-            .Some(pos) => .Some(pos)
-            .None => if header_end < sig_hi {
-                lsp_find_last_ident(raw.view_of(), needle.view_of(), sig_lo, sig_hi)
-            } else { .None }
-        }
-        if found is .Some(pos) {
-            let lo = item_file_lo + pos
-            let hi = lo + needle.len()
+        if found is .Some(id_sp) {
+            let lo = item_file_lo + id_sp.lo
+            let hi = item_file_lo + id_sp.hi
             return blood.lsp.ByteSpan.clamp_within(blood.lsp.ByteSpan.new(lo, hi), item_span)
         }
     }
