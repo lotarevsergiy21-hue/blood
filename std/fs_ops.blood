@@ -78,40 +78,76 @@ priv fn walk_sort(mut v: Vec<std.sys.DirEntry>) {
     }
 }
 
-/// Joins `dir` (with precomputed trailing-separator `prefix`) and `name` identically to
-/// `std.path.join_in(flavor, dir, name)` in at most one allocation (inline SSO up to 23 bytes).
+/// Trailing separator action applied between `prefix` and `name` in [[join_entry]].
+@derive(Copy, std.Eq)
+priv enum TrailSep {
+    Keep,
+    Backslash,
+}
+
+/// Precomputed directory prefix for [[walk_entries]], avoiding an extra allocation when `dir`
+/// already ends with a separator or needs none.
+priv enum DirPrefix {
+    Borrow,
+    ReplaceTrailSlash,
+    Owned(str),
+}
+
+/// Joins `dir` and `name` using precomputed `prefix` and `trail` in at most one heap allocation
+/// (inline SSO up to 23 bytes).
 @inline
-priv fn join_entry(flavor: std.path.PathFlavor, dir: str, prefix: str, name: str) -> str {
-    if name.len == 0u64 {
+priv fn join_entry(
+    flavor: std.path.PathFlavor,
+    dir: str,
+    prefix: str,
+    trail: TrailSep,
+    name: str,
+) -> str {
+    if name.len() == 0 {
         return dir.clone()
     }
-    if prefix.len == 0u64 || std.path.is_abs_in(flavor, name) {
+    if dir.len() == 0 || std.path.is_abs_in(flavor, name) {
         return name.clone()
     }
-    let total: u64 = prefix.len + name.len
+    let sep_len: u64 = if trail is .Backslash { 1 } else { 0 }
+    let total = prefix.len() + sep_len + name.len()
     if total <= SSO_MAX {
-        return std.text.concat(prefix, name)
+        return match trail {
+            .Keep => std.text.concat(prefix, name),
+            .Backslash => std.text.concat(std.text.concat(prefix, "\\"), name),
+        }
     }
-    let out: str = std.text.with_capacity(total)
+    let out = std.text.with_capacity(total)
     out.push(prefix)
+    if trail is .Backslash {
+        out.push("\\")
+    }
     out.push(name)
     out
 }
 
-/// Appends one trailing host separator to non-empty `dir` when absent, returning `None` when
-/// `dir` already needs no separator so the caller can borrow `dir` without cloning it.
-priv fn dir_prefix(flavor: std.path.PathFlavor, dir: str) -> Option<str> {
-    if dir.len == 0u64 || std.path.is_sep_in(flavor, dir.byte(dir.len - 1u64)) {
-        return .None
+/// Computes the trailing-separator prefix for `dir` without cloning when `dir` already needs no
+/// new separator. On Windows, a non-verbatim trailing `/` yields `ReplaceTrailSlash` so joined
+/// entries use `\\` without cloning a prefix; verbatim (`\\?\`) paths treat `/` literally.
+priv fn dir_prefix(flavor: std.path.PathFlavor, dir: str) -> DirPrefix {
+    let len = dir.len()
+    if len == 0 {
+        return .Borrow
     }
+    let last = dir.byte(len - 1)
     match flavor {
-        std.path.PathFlavor.Posix => .Some(std.text.concat(dir, "/")),
-        std.path.PathFlavor.Windows => {
-            let wp: std.path.WinPrefix = std.path.parse_win_prefix(dir)
-            if wp.kind is std.path.WinPrefixKind.DriveRel && dir.len == 2u64 {
-                .None
+        .Posix => if last == '/' { .Borrow } else { .Owned(std.text.concat(dir, "/")) },
+        .Windows => {
+            if last == '\\' {
+                return .Borrow
+            }
+            let wp = std.path.parse_win_prefix(dir)
+            if wp.kind is .DriveRel && len == 2 {
+                .Borrow
+            } else if last == '/' && !std.path.win_kind_seps_literal(wp.kind) {
+                .ReplaceTrailSlash
             } else {
-                .Some(std.text.concat(dir, "\\"))
+                .Owned(std.text.concat(dir, "\\"))
             }
         },
     }
@@ -122,6 +158,7 @@ priv fn push_walk_entries(
     flavor: std.path.PathFlavor,
     dir: str,
     prefix: str,
+    trail: TrailSep,
     entries: Vec<std.sys.DirEntry>,
     depth: u32,
     mut steps: Vec<Step>,
@@ -132,7 +169,7 @@ priv fn push_walk_entries(
         let name: str = entries[k].name
         if name != "." && name != ".." {
             steps.push(Step.Take {
-                path: join_entry(flavor, dir, prefix, name),
+                path: join_entry(flavor, dir, prefix, trail, name),
                 is_dir: entries[k].kind is std.sys.FileKind.Dir,
                 depth,
             })
@@ -210,8 +247,33 @@ priv fn walk_entries(root: str, mut skipped: Vec<str>) -> Vec<std.fs_ops.WalkEnt
                 if n > 0u64 {
                     walk_sort(mut entries)
                     match dir_prefix(flavor, dir) {
-                        .Some(prefix) => push_walk_entries(flavor, dir, prefix, entries, depth, mut steps),
-                        .None => push_walk_entries(flavor, dir, dir, entries, depth, mut steps),
+                        .Owned(prefix) => push_walk_entries(
+                            flavor,
+                            dir,
+                            prefix,
+                            .Keep,
+                            entries,
+                            depth,
+                            mut steps,
+                        ),
+                        .Borrow => push_walk_entries(
+                            flavor,
+                            dir,
+                            dir,
+                            .Keep,
+                            entries,
+                            depth,
+                            mut steps,
+                        ),
+                        .ReplaceTrailSlash => push_walk_entries(
+                            flavor,
+                            dir,
+                            dir[0..dir.len() - 1],
+                            .Backslash,
+                            entries,
+                            depth,
+                            mut steps,
+                        ),
                     }
                 }
             },

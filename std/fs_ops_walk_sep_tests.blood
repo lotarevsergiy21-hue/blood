@@ -1,0 +1,79 @@
+/// Regression tests for trailing-separator handling in `std.fs_ops.walk_dir`.
+namespace std.fs_ops
+
+/// Joins `dir` and `name` using the same `dir_prefix` and `join_entry` path as `walk_entries`.
+priv fn walk_join(flavor: std.path.PathFlavor, dir: str, name: str) -> str {
+    match dir_prefix(flavor, dir) {
+        .Owned(prefix) => join_entry(flavor, dir, prefix, .Keep, name),
+        .Borrow => join_entry(flavor, dir, dir, .Keep, name),
+        .ReplaceTrailSlash => join_entry(flavor, dir, dir[0..dir.len() - 1], .Backslash, name),
+    }
+}
+
+test "dir_prefix and join_entry normalize Windows trailing slash without mixing separators" {
+    let win = std.path.PathFlavor.Windows
+    assert dir_prefix(win, "dir") is .Owned
+    assert dir_prefix(win, r#"dir\"#) is .Borrow
+    assert dir_prefix(win, "dir/") is .ReplaceTrailSlash
+    assert dir_prefix(win, "C:") is .Borrow
+    assert dir_prefix(win, "/") is .ReplaceTrailSlash
+    assert dir_prefix(win, "") is .Borrow
+    assert dir_prefix(win, r#"\\?\C:\dir/"#) is .Owned
+    assert dir_prefix(win, r#"\\?\C:\dir\"#) is .Borrow
+
+    assert walk_join(win, "dir", "item.txt") == r#"dir\item.txt"#
+    assert walk_join(win, r#"dir\"#, "item.txt") == r#"dir\item.txt"#
+    assert walk_join(win, "dir/", "item.txt") == r#"dir\item.txt"#
+    assert walk_join(win, "a/b/", "item.txt") == walk_join(win, "a/b", "item.txt")
+    assert walk_join(win, "C:/", "item.txt") == r#"C:\item.txt"#
+    assert walk_join(win, r#"C:\"#, "item.txt") == r#"C:\item.txt"#
+    assert walk_join(win, "C:", "item.txt") == "C:item.txt"
+    assert walk_join(win, "/", "item.txt") == r#"\item.txt"#
+    assert walk_join(win, r#"\\srv\sh/"#, "item.txt") == r#"\\srv\sh\item.txt"#
+    assert walk_join(win, "//srv/sh/", "item.txt") == r#"//srv/sh\item.txt"#
+    assert walk_join(win, r#"\\?\C:\dir/"#, "item.txt") == r#"\\?\C:\dir/\item.txt"#
+    assert walk_join(win, r#"\\?\C:\dir\"#, "item.txt") == r#"\\?\C:\dir\item.txt"#
+    assert walk_join(win, r#"\\.\pipe/"#, "x") == r#"\\.\pipe\x"#
+    assert walk_join(win, "0123456789abcdefghi/", "abc") == r#"0123456789abcdefghi\abc"#
+    assert walk_join(win, "0123456789abcdefghi/", "abcd") == r#"0123456789abcdefghi\abcd"#
+    assert walk_join(win, "dir/", "") == "dir/"
+    assert walk_join(win, "", "item.txt") == "item.txt"
+
+    let long_dir = "directory_name_exceeding_sso_limit/"
+    assert walk_join(win, long_dir, "item.txt") == r#"directory_name_exceeding_sso_limit\item.txt"#
+
+    let posix = std.path.PathFlavor.Posix
+    assert walk_join(posix, "dir", "item.txt") == "dir/item.txt"
+    assert walk_join(posix, "dir/", "item.txt") == "dir/item.txt"
+    assert walk_join(posix, r#"dir\"#, "item.txt") == r#"dir\/item.txt"#
+    assert walk_join(posix, "/", "item.txt") == "/item.txt"
+}
+
+test "walk_dir with trailing slash matches bare root across nested subdirectories" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("blood-walk-sep")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let flavor = std.path.host_flavor()
+        let root = std.r#test.TempDir.path(td)
+        let sub = std.path.join_in(flavor, root, "sub")
+        std.sys.Fs.create_dir(sub)?
+        std.sys.Fs.write(std.path.join_in(flavor, root, "item.txt"), std.bytes.of_str("x"))?
+        std.sys.Fs.write(std.path.join_in(flavor, sub, "x.txt"), std.bytes.of_str("y"))?
+
+        let bare = std.fs_ops.walk_dir(root)?
+        let with_slash = std.fs_ops.walk_dir(std.text.concat(root, "/"))?
+        assert bare.len() == 3
+        assert with_slash.len() == 3
+        for i in 0..3 {
+            assert with_slash[i].path == bare[i].path
+        }
+
+        if std.os.target() is .Windows {
+            let with_backslash = std.fs_ops.walk_dir(std.text.concat(root, "\\"))?
+            assert with_backslash.len() == 3
+            for i in 0..3 {
+                assert with_backslash[i].path == bare[i].path
+            }
+        }
+    }
+}
