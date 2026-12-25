@@ -1,0 +1,301 @@
+namespace blood.drive
+
+priv fn pkg_target_root(
+    n: u64, pkg: str, name: str, path: str, kind: K2Declaration,
+) -> K2TestRoot {
+    K2TestRoot { id: kp_id(n), pkg: pkg.clone(), name: name.clone(), path: path.clone(), kind }
+}
+
+priv fn pkg_target_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn pkg_target_refuses_without_catalog(
+    mut disk: blood.drive_core.Disk,
+    db: str,
+    root: str,
+    target: str,
+    mut lib: QueryStd,
+    id: blood.emit.BinaryIdentity,
+    mut prof: blood.drive_core.RunProfile,
+) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused
+} {
+    let req = TestRequest { targets: [target.clone()], list: true }
+    let inv = CliInvocation {
+        db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: req.clone() },
+    }
+    try {
+        let _ = k2_test_checkout(mut disk, inv, req, root, root, mut lib, id, mut prof)?
+        false
+    } catch {
+        HostRefusal { text, .. } => text.contains("catalog")
+        _ => ?
+    }
+}
+
+test "workspace package target beats a dependency function with the same leaf name" {
+    let rows: Vec<K2TestRoot> = [
+        pkg_target_root(1, "lib", "lib.shapes", "lib/lib.blood", .Definition),
+        pkg_target_root(2, "shapes", "shapes.twice", "app/shapes.blood", .Definition),
+        pkg_target_root(3, "shapes", "shapes.doubles", "app/shapes_tests.blood", .Plain),
+        pkg_target_root(4, "other", "other.uses_twice", "other/other_tests.blood", .Plain),
+        pkg_target_root(5, "other", "other.uses_lib", "other/lib_tests.blood", .Plain),
+    ]
+    let cap = kp_capture([
+        kp_edge(4, 2, .TransitiveDef),
+        kp_edge(5, 1, .TransitiveDef),
+    ])
+    let empty_change = K2Change {}
+    for all_reaching in [false, true] {
+        let req = TestRequest { targets: ["shapes"], all_reaching }
+        let args = k2_local_args(req)
+        let selected = k2_targets(rows, req, args, empty_change)
+        assert selected.first_bare_idx is .None
+        assert selected.files.len() == 0
+        assert selected.named.len() == 0
+        assert selected.suite
+        let got = plan(cap, rows, req, empty_change)
+        let dir_req = TestRequest { targets: ["app"], all_reaching }
+        let by_dir = plan(cap, rows, dir_req, empty_change)
+        assert kp_names(got) == ["shapes.doubles"]
+        assert got.refused.len() == 0
+        assert got.omitted == 0
+        assert kp_names(got) == kp_names(by_dir)
+        assert got.scope == by_dir.scope
+    }
+    // The colliding dependency function stays selectable by its qualified name.
+    let qual = plan(cap, rows, TestRequest { targets: ["lib.shapes"] }, empty_change)
+    assert kp_names(qual) == ["other.uses_lib"]
+    assert qual.refused.len() == 0
+}
+
+test "suite-free workspace package matches directory reachability and skips nested packages" {
+    let rows: Vec<K2TestRoot> = [
+        pkg_target_root(1, "lib", "lib.shapes", "lib/lib.blood", .Definition),
+        pkg_target_root(2, "shapes", "shapes.twice", "app/shapes.blood", .Definition),
+        pkg_target_root(3, "shapes.sub", "shapes.sub.ok", "app/sub/sub_tests.blood", .Plain),
+        pkg_target_root(4, "mid", "mid.wrap", "mid/mid.blood", .Definition),
+        pkg_target_root(5, "near", "near.hit", "near/near_tests.blood", .Plain),
+        pkg_target_root(6, "far", "far.hit", "far/far_tests.blood", .Plain),
+        pkg_target_root(7, "ret", "ret.hit", "ret/ret_tests.blood", .Plain),
+        pkg_target_root(8, "lib", "lib.shapes.sub", "lib/sub.blood", .Definition),
+        pkg_target_root(11, "lib", "lib.retired_pkg", "lib/retired.blood", .Definition),
+        pkg_target_root(12, "caller", "caller.old_pkg", "caller/old_tests.blood", .Plain),
+    ]
+    let cap = kp_capture([
+        kp_edge(5, 2, .TransitiveDef),
+        kp_edge(4, 2, .TransitiveDef),
+        kp_edge(6, 4, .TransitiveDef),
+    ])
+    let change = K2Change {
+        before: [
+            kp_edge(7, 9, .TransitiveDef),
+            kp_edge(12, 13, .TransitiveDef),
+        ],
+        retired: [
+            pkg_target_root(9, "shapes", "shapes.old", "app/old.blood", .Definition),
+            pkg_target_root(13, "retired_pkg", "retired_pkg.fn", "gone/old.blood", .Definition),
+        ],
+    }
+    let local = plan(cap, rows, TestRequest { targets: ["shapes"] }, change)
+    assert local.scope is .Local
+    assert kp_names(local) == ["near.hit", "ret.hit"]
+    assert local.omitted == 1
+    assert local.refused.len() == 0
+    let wide = plan(cap, rows, TestRequest { targets: ["shapes"], all_reaching: true }, change)
+    assert wide.scope is .Reaching
+    assert kp_names(wide) == ["near.hit", "ret.hit", "far.hit"]
+    assert wide.omitted == 0
+    assert wide.refused.len() == 0
+    // Dotted package names match as packages and beat colliding dotted suffixes.
+    let dotted = plan(cap, rows, TestRequest { targets: ["shapes.sub"] }, change)
+    assert kp_names(dotted) == ["shapes.sub.ok"]
+    assert dotted.refused.len() == 0
+    // A fully-retired package with a recorded path still beats a colliding symbol suffix.
+    let gone = plan(cap, rows, TestRequest { targets: ["retired_pkg"] }, change)
+    assert kp_names(gone) == ["caller.old_pkg"]
+    assert gone.refused.len() == 0
+}
+
+test "directory targets, explicit paths, projection, and dependencies keep package lookup bounded" {
+    let rows: Vec<K2TestRoot> = [
+        pkg_target_root(1, "shapes", "shapes.pkg_case", "app/shapes_tests.blood", .Plain),
+        pkg_target_root(2, "other", "other.dir_case", "shapes/dir_tests.blood", .Plain),
+        pkg_target_root(3, "ext", "ext.api", ".blood/pkgs/ext/lib.blood", .Definition),
+        pkg_target_root(4, "app", "app.ext", "src/ext_tests.blood", .Plain),
+        pkg_target_root(5, "app", "app.std", "src/std_tests.blood", .Plain),
+        K2TestRoot {
+            dependency: true,
+            ..pkg_target_root(6, "std", "std.leaf", "std/leaf_tests.blood", .Plain)
+        },
+        pkg_target_root(7, "helper", "helper.only", "helper_dir/h_tests.blood", .Definition),
+        pkg_target_root(8, "lib", "lib.helper", "lib/h.blood", .Definition),
+        kp_root(9, "anon.case", "anon/a_tests.blood", .Plain),
+    ]
+    let empty_cap = kp_capture([])
+    let empty_change = K2Change {}
+    // An existing directory matching the name wins over a package in another folder.
+    let dir_wins = plan(empty_cap, rows, TestRequest { targets: ["shapes"] }, empty_change)
+    assert kp_names(dir_wins) == ["other.dir_case"]
+    // Explicit path spellings, `.blood` operands, and empty strings stay outside package lookup.
+    assert blood.drive_core.pkg_name_fault("shapes.blood") is .None
+    let only_pkg: Vec<K2TestRoot> = [
+        pkg_target_root(1, "shapes", "shapes.pkg_case", "app/shapes_tests.blood", .Plain),
+        pkg_target_root(2, "shapes.blood", "sb.case", "app/sb_tests.blood", .Plain),
+    ]
+    for raw in ["shapes/", "./shapes", "shapes.blood", ""] {
+        let req = TestRequest { targets: [raw.clone()] }
+        let p = plan(empty_cap, only_pkg, req, empty_change)
+        assert p.picks.len() == 0
+        assert p.refused == [K2Notice { name: raw.clone(), why: "unknown test target" }]
+    }
+    // Projected checkouts allow only direct paths, never package-name lookups.
+    let proj_req = TestRequest { targets: ["shapes"] }
+    let proj = k2_targets(only_pkg, proj_req, k2_local_args(proj_req), empty_change, .PathsOnly)
+    assert proj.direct.len() == 0
+    assert proj.refused == [K2Notice { name: "shapes", why: "unknown test target" }]
+    // External and std dependency packages do not shadow a local target name.
+    let ext_hit = plan(empty_cap, rows, TestRequest { targets: ["ext"] }, empty_change)
+    assert kp_names(ext_hit) == ["app.ext"]
+    let std_req = TestRequest { targets: ["std"] }
+    let std_args: Vec<K2TargetArg> = [k2_target_arg("std", "src/std")]
+    let std_sel = k2_targets(rows, std_req, std_args, empty_change)
+    assert std_sel.direct.contains(kp_id(5))
+    assert !std_sel.direct.contains(kp_id(6))
+    // A helper-only test-file package yields no matching tests rather than falling through.
+    let cap = kp_capture([kp_edge(4, 8, .TransitiveDef)])
+    let empty_pkg = plan(cap, rows, TestRequest { targets: ["helper"] }, empty_change)
+    assert empty_pkg.picks.len() == 0
+    assert empty_pkg.refused == [K2Notice { name: "", why: "no matching tests" }]
+    // Empty target string does not match anonymous roots whose pkg is empty.
+    let empty_req = TestRequest { targets: [""] }
+    let empty_sel = k2_targets(rows, empty_req, k2_local_args(empty_req), empty_change)
+    assert empty_sel.direct.len() == 0
+    assert empty_sel.refused == [K2Notice { name: "", why: "unknown test target" }]
+    // A catalog-less retired root (empty path) is excluded from package-scope matching.
+    let gone_change = K2Change {
+        retired: [pkg_target_root(10, "gone", "other.gone_fn", "", .Definition)],
+    }
+    let gone_req = TestRequest { targets: ["gone"] }
+    let gone_sel = k2_targets(rows, gone_req, k2_local_args(gone_req), gone_change)
+    assert gone_sel.files.len() == 0
+    assert gone_sel.refused == [K2Notice { name: "gone", why: "unknown test target" }]
+}
+
+test "seeded campaign on a colliding package picks direct tests and skips plain ones" {
+    let rows: Vec<K2TestRoot> = [
+        pkg_target_root(1, "lib", "lib.shapes", "lib/lib.blood", .Definition),
+        pkg_target_root(2, "shapes", "custom.seeded", "app/shapes_tests.blood", .Seed),
+        pkg_target_root(3, "shapes", "custom.plain", "app/shapes_tests.blood", .Plain),
+    ]
+    let req = TestRequest {
+        targets: ["shapes"],
+        cases: .Seeds { span: blood.runner.SimSpan { start: 0, count: 2 } },
+    }
+    let got = plan(kp_capture([]), rows, req, K2Change {})
+    assert got.scope is .Declarations
+    assert kp_names(got) == ["custom.seeded"]
+    assert got.refused.len() == 0
+    assert got.skipped == [K2Notice { name: "custom.plain", why: "not a seeded test" }]
+}
+
+test "checkout resolves workspace package name from root and subdir and refuses without catalog" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "k2-pkg-target")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        std.os.mkdir_all("$root/app")?
+        std.os.mkdir_all("$root/lib")?
+        pkg_target_write("$root/workspace.blood", "Workspace { members: [\"app\", \"lib\"] }\n")?
+        pkg_target_write("$root/lib/package.blood", "Package { name: \"lib\", src: \".\" }\n")?
+        pkg_target_write(
+            "$root/lib/lib.blood", "namespace lib\npub fn shapes(n: u64) -> u64 { n + 1 }\n",
+        )?
+        pkg_target_write("$root/app/package.blood", "Package { name: \"shapes\", src: \".\" }\n")?
+        pkg_target_write(
+            "$root/app/shapes.blood", "namespace shapes\npub fn twice(n: u64) -> u64 { n * 2 }\n",
+        )?
+        pkg_target_write(
+            "$root/app/shapes_tests.blood",
+            "namespace shapes\ntest \"doubles\" { let _ = twice(2) }\n",
+        )?
+        let db = "$dir/db"
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(88), "")?
+        let lib = QueryStd {}
+        let prof = blood.drive_core.RunProfile.off()
+        let check_inv = CliInvocation {
+            db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] },
+        }
+        assert qv2_run(check_inv, root, mut lib, id, mut prof)?.code == 0
+        let disk = blood.drive_core.system_disk()
+        for cwd in [root.clone(), "$root/lib"] {
+            for all_reaching in [false, true] {
+                let req = TestRequest { targets: ["shapes"], all_reaching, list: true }
+                let inv = CliInvocation {
+                    db: db.clone(),
+                    branch: "main",
+                    format: .Compact,
+                    cmd: .Test { req: req.clone() },
+                }
+                let r = k2_test_checkout(mut disk, inv, req, root, cwd, mut lib, id, mut prof)?
+                assert r.ok
+                assert r.refused == 0
+                assert r.listed == 1
+                assert r.choices[0].name == "shapes.doubles"
+            }
+        }
+        // Moving a file and removing accepted-catalog refuses the package target like a path,
+        // while the qualified dependency function still resolves without the catalog.
+        std.sys.Fs.rename("$root/app/shapes.blood", "$root/app/shapes_moved.blood")?
+        std.sys.Fs.remove(accepted_catalog_path(k2_cache_dir(db)))?
+        assert pkg_target_refuses_without_catalog(
+            mut disk, db, root, "shapes", mut lib, id, mut prof,
+        )?
+        // A still-live definition moved into `.blood/pkgs/` (same DefId) also refuses without
+        // the accepted catalog even while `lib.shapes` satisfies name lookup.
+        let prior = blood.store_v2.recover_tip(k2_store_dir(db))?
+        let ext_roots: Vec<K2TestRoot> = []
+        for e in qv2_entries(mut prior)? {
+            let full = blood.declared_join(e.name.ns, e.name.label)
+            if e.name.pkg == "shapes" {
+                ext_roots.push(K2TestRoot {
+                    id: e.id,
+                    name: full,
+                    path: ".blood/pkgs/shapes/shapes.blood",
+                    kind: .Definition,
+                    pkg: "shapes",
+                })
+            } else if e.name.pkg == "lib" {
+                ext_roots.push(K2TestRoot {
+                    id: e.id, name: full, path: "lib/lib.blood", kind: .Definition, pkg: "lib",
+                })
+            }
+        }
+        let q = qv2_request(db, .Check { names: [] }, id)
+        let ext_refused = try {
+            let _ = k2_retired(mut prior, q, ext_roots, [k2_target_arg("shapes", "shapes")])?
+            false
+        } catch {
+            HostRefusal { text, .. } => text.contains("catalog")
+        }
+        assert ext_refused
+        let qual_req = TestRequest { targets: ["lib.shapes"], list: true }
+        let qual_inv = CliInvocation {
+            db: db.clone(), branch: "main", format: .Compact, cmd: .Test { req: qual_req.clone() },
+        }
+        let qual = k2_test_checkout(
+            mut disk, qual_inv, qual_req, root, root, mut lib, id, mut prof,
+        )?
+        assert !qual.ok
+        assert qual.refused == 1
+        assert qual.refusals == [K2Notice { name: "", why: "no matching tests" }]
+        // Removing the whole package (leaving only `lib.shapes` live) still refuses without the
+        // accepted catalog instead of silently falling through to `lib.shapes`.
+        pkg_target_write("$root/workspace.blood", "Workspace { members: [\"lib\"] }\n")?
+        std.os.remove_all("$root/app")?
+        assert pkg_target_refuses_without_catalog(
+            mut disk, db, root, "shapes", mut lib, id, mut prof,
+        )?
+    }
+}
