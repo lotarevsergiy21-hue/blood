@@ -23,6 +23,119 @@ priv fn check_diag_word(d: blood.Diag, index: u64) -> str {
     }
 }
 
+priv fn diag_tree_all_direct(tree: blood.TyTree, direct: u64) -> bool {
+    for node in tree.types.nodes {
+        match node {
+            .Named { slot, .. } | .Variant { slot, .. } => {
+                if slot.slots.len() != 0 && slot.slots[0].to_u64() >= direct { return false }
+            }
+            _ => ()
+        }
+    }
+    true
+}
+
+priv fn evidence_build_names(
+    env: blood.Sigs,
+    direct: u64,
+    home: str,
+    diag: blood.Diag,
+) -> blood.drive_core.SlotNames {
+    let slots: Vec<str> = []
+    for i in 0..direct {
+        let row = env.slot[i].to_u64()
+        let label = if row < env.names.len() { env.names[row].clone() } else { "" }
+        slots.push(label)
+    }
+    let deep = Map.new<u64, str>()
+    for arg in diag.args {
+        let .Ty { ty } = arg else { continue }
+        for node in ty.types.nodes {
+            let sp = match node {
+                .Named { slot, .. } => slot
+                .Variant { slot, .. } => slot
+                _ => continue
+            }
+            if sp.forwarded || sp.slots.len() < 2 || sp.slots[0].to_u64() >= direct { continue }
+            let .Some(key) = blood.drive_core.slot_key(sp) else { continue }
+            let .Some(row) = blood.row_at(env, sp) else { continue }
+            if row.to_u64() < env.names.len() && env.names[row.to_u64()] != "" {
+                deep.insert(key, env.names[row.to_u64()].clone())
+            }
+        }
+    }
+    let pres = blood.Presentation {
+        name: home.clone(), docs: "", locals: [], slots, type_params: [],
+    }
+    blood.drive_core.SlotNames { pres: .Some(pres), deep }
+}
+
+priv struct EvidenceProbe {
+    priv diag: blood.Diag
+    priv direct: u64
+    priv slot_count: u64
+    priv names: blood.drive_core.SlotNames
+}
+
+priv fn evidence_mismatch_probe(
+    src: str,
+    home: str,
+) -> Option<EvidenceProbe> fails { blood.Rejected, blood.Unsupported } {
+    let tree = blood.parse(src)?
+    let ids: Vec<u32> = [i.to_u32() for i in 0..tree.items.len()]
+    let empty_names = blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] }
+    let rows = blood.resolve.resolve_items_at(tree, ids, empty_names, "src/main.blood")?
+    if rows.len() == 0 { return .None }
+    let env = blood.Sigs.empty()
+    let row_ns: Vec<Option<str>> = []
+    let last = rows.len() - 1
+    for i in 0..rows.len() {
+        let d = rows[i].draft.def
+        env.slot = []
+        let edges: Vec<Option<u32>> = []
+        for sl in d.slots {
+            if sl.target == blood.zero_hash() {
+                env.slot.push(std.u32.MAX)
+                edges.push(.None)
+            } else {
+                let row = env.defs.index_of(sl.target)
+                    ?? fail missing(.Whole, .Malformed)
+                env.slot.push(row.to_u32())
+                edges.push(.Some(row.to_u32()))
+            }
+        }
+        if i < last {
+            let sig = sig_of(d, env)?
+            let h = blood.resolve.group_plain_hash(d, tree.items[i].span)?
+            blood.Sigs.push_instance(mut env, h, sig, edges)
+            env.names.push(ct_item_name(tree, i))
+            row_ns.push(ct_item_ns(tree, i))
+        }
+    }
+    let draft = rows[last].draft.clone()
+    let direct = draft.def.slots.len()
+    let own_ns = ct_item_ns(tree, last)
+    let full_env = fill_restore_dot_slots(draft, env)
+    let slot_count = full_env.slot.len()
+    let rejected: Option<blood.Diag> = try {
+        let _ = check_draft_at_ns(
+            draft, full_env, home, "src/main.blood", own_ns, move row_ns,
+        )?
+        .None
+    } catch {
+        blood.Rejected { diags } => if diags.len() == 0 { .None } else { .Some(diags[0].clone()) }
+        _ => ?
+    }
+    let .Some(diag) = move rejected else { return .None }
+    let names = evidence_build_names(full_env, direct, home, diag)
+    .Some(EvidenceProbe { diag: move diag, direct, slot_count, names })
+}
+
+priv fn render_diag_line(move d: blood.Diag, names: blood.drive_core.SlotNames) -> str {
+    let why = blood.drive.Why.Rejected { diags: [move d] }
+    blood.drive_core.diag_row_human(blood.drive_core.diag_row(why, names))
+}
+
 test "missing associated function on generic struct reports unbound_name" {
     let hdr = """
 namespace repro
@@ -106,4 +219,284 @@ pub fn entry() { let _ = Boxed.mk() }
     assert check_diag_word(anon.diags[0], 1) == "this type has no associated function `nope`"
     let kw = missing_type_member(env, blood.SlotPath { slots: [] }, "match", .Whole)?
     assert check_diag_word(kw.diags[0], 0) == "r#match"
+}
+
+test "type_mismatch names both types when array elements come from a dot call" {
+    let hdr = """
+namespace repro
+struct Item { n: u32 }
+struct Bag<T> { len: u64 }
+struct All { items: Bag<Item> }
+struct Source { at: u32 }
+fn Source.next(s: Source) -> Item { Item { n: s.at } }
+"""
+    let dot_src = """
+${hdr}fn all() -> All {
+    let s = Source { at: 0 }
+    let items = [s.next(), s.next()]
+    All { items: move items }
+}
+"""
+    let .Some(dot_pb) = evidence_mismatch_probe(dot_src, "repro.all")? else {
+        assert false
+        return
+    }
+    assert dot_pb.slot_count > dot_pb.direct
+    assert dot_pb.diag.code is .TypeMismatch
+    assert dot_pb.diag.args.len() == 2
+    let .Ty { ty: exp_tree } = dot_pb.diag.args[0] else { assert false; return }
+    let .Ty { ty: got_tree } = dot_pb.diag.args[1] else { assert false; return }
+    assert diag_tree_all_direct(exp_tree, dot_pb.direct)
+    assert diag_tree_all_direct(got_tree, dot_pb.direct)
+    let want_two = "expected `repro.Bag<repro.Item>`, found `[repro.Item; 2]`"
+    assert render_diag_line(move dot_pb.diag, dot_pb.names).contains(want_two)
+
+    let local_src = """
+${hdr}fn all() -> All {
+    let s = Source { at: 0 }
+    let one = s.next()
+    let items = [move one]
+    All { items: move items }
+}
+"""
+    let .Some(loc_pb) = evidence_mismatch_probe(local_src, "repro.all")? else {
+        assert false
+        return
+    }
+    assert loc_pb.slot_count > loc_pb.direct
+    assert loc_pb.diag.code is .TypeMismatch
+    let .Ty { ty: loc_got } = loc_pb.diag.args[1] else { assert false; return }
+    assert diag_tree_all_direct(loc_got, loc_pb.direct)
+    let want_one = "expected `repro.Bag<repro.Item>`, found `[repro.Item; 1]`"
+    assert render_diag_line(move loc_pb.diag, loc_pb.names).contains(want_one)
+
+    let single_src = """
+${hdr}fn all() -> All {
+    let s = Source { at: 0 }
+    All { items: s.next() }
+}
+"""
+    let .Some(s_pb) = evidence_mismatch_probe(single_src, "repro.all")? else {
+        assert false
+        return
+    }
+    assert s_pb.slot_count > s_pb.direct
+    assert s_pb.diag.code is .TypeMismatch
+    let .Ty { ty: s_got } = s_pb.diag.args[1] else { assert false; return }
+    assert diag_tree_all_direct(s_got, s_pb.direct)
+    let want_item = "expected `repro.Bag<repro.Item>`, found `repro.Item`"
+    assert render_diag_line(move s_pb.diag, s_pb.names).contains(want_item)
+
+    // Control: explicit qualified call still spells both sides identically.
+    let qual_src = """
+${hdr}fn all() -> All {
+    let s = Source { at: 0 }
+    let items = [Source.next(s), Source.next(s)]
+    All { items: move items }
+}
+"""
+    let .Some(q_pb) = evidence_mismatch_probe(qual_src, "repro.all")? else {
+        assert false
+        return
+    }
+    assert render_diag_line(move q_pb.diag, q_pb.names).contains(want_two)
+}
+
+test "infer_evidence_ty rewrites multi-hop candidate slots up to four hops and stops on cycles" {
+    let empty_sig = fx_sig([], .Test { params: [] })
+    let defs = [fx_hash(i + 1) for i in 0..8]
+    let sigs = [empty_sig.clone() for _ in 0..8]
+    // Chain: 0 -> 1 -> 2 -> 3 -> 4 -> 5; candidate slot 1 -> row 6 with edge 0 -> target.
+    let edges: Vec<Vec<Option<u32>>> = [
+        [.Some(1)],
+        [.Some(2)],
+        [.Some(3)],
+        [.Some(4)],
+        [.Some(5)],
+        [],
+        [.Some(2)],
+        [],
+    ]
+    let env = fx_env([], empty_sig)
+    env.d.slots = [fx_slot(1)]
+    env.sigs = blood.Sigs { slot: [0, 6], defs, sigs, edges }
+
+    let types = blood.Types {
+        nodes: [
+            .Named { slot: blood.SlotPath { slots: [1, 0] }, args: [] },
+            .Array { elem: blood.Ordinal.of(0), len: 2 },
+        ],
+    }
+
+    // 3 hops: [1, 0] -> row 2 -> [0, 0, 0], packable by slot_key.
+    let three = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: s3, .. } = three.types.nodes[0] else { assert false; return }
+    assert s3.slots == [0u16, 0u16, 0u16]
+    assert blood.drive_core.slot_key(s3) is .Some
+
+    // 4 hops: [1, 0] -> row 3 -> [0, 0, 0, 0], packable by slot_key.
+    env.sigs.edges[6] = [.Some(3)]
+    let four = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: s4, .. } = four.types.nodes[0] else { assert false; return }
+    assert s4.slots == [0u16, 0u16, 0u16, 0u16]
+    assert blood.drive_core.slot_key(s4) is .Some
+
+    // 5 hops: exceeds slot_key cap (4), stays unchanged.
+    env.sigs.edges[6] = [.Some(4)]
+    let five = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: s5, .. } = five.types.nodes[0] else { assert false; return }
+    assert s5.slots == [1u16, 0u16]
+
+    // Unreachable row (7), or a type only behind candidate slots, stays unchanged.
+    env.sigs.edges[6] = [.Some(7)]
+    let miss = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: sm, .. } = miss.types.nodes[0] else { assert false; return }
+    assert sm.slots == [1u16, 0u16]
+
+    // Cycle (0 -> 1 -> 0) and u32.MAX sentinel terminate without corrupting the slot.
+    env.sigs.edges[1] = [.Some(0)]
+    let cyc = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: sc, .. } = cyc.types.nodes[0] else { assert false; return }
+    assert sc.slots == [1u16, 0u16]
+    let sent_types = blood.Types {
+        nodes: [.Named { slot: blood.SlotPath { slots: [1] }, args: [] }],
+    }
+    env.sigs.slot = [std.u32.MAX, std.u32.MAX]
+    let sent = infer_evidence_ty(env, sent_types, blood.Ordinal.of(0))
+    let .Named { slot: ss, .. } = sent.types.nodes[0] else { assert false; return }
+    assert ss.slots == [1]
+
+    // A valid candidate still recovers past a u32.MAX direct root and intermediate edge.
+    env.d.slots = [fx_slot(1), fx_slot(2)]
+    env.sigs.slot = [std.u32.MAX, 0, 6]
+    env.sigs.edges[0] = [.Some(std.u32.MAX), .Some(1)]
+    env.sigs.edges[1] = [.Some(2)]
+    env.sigs.edges[6] = [.Some(2)]
+    let sent_search = blood.Types {
+        nodes: [.Named { slot: blood.SlotPath { slots: [2, 0] }, args: [] }],
+    }
+    let sent_ok = infer_evidence_ty(env, sent_search, blood.Ordinal.of(0))
+    let .Named { slot: sso, .. } = sent_ok.types.nodes[0] else { assert false; return }
+    assert sso.slots == [1, 1, 0]
+    env.d.slots = [fx_slot(1)]
+
+    // Wide hops follow blood.slot_index_fits: edges 255 and 256 both recover and pack in slot_key.
+    let wide_edges: Vec<Option<u32>> = Vec.filled(262, .None)
+    wide_edges[255] = .Some(7)
+    wide_edges[256] = .Some(5)
+    wide_edges[260] = .Some(1)
+    let wide_hop2: Vec<Option<u32>> = Vec.filled(301, .None)
+    wide_hop2[300] = .Some(2)
+    let wide_hop3: Vec<Option<u32>> = Vec.filled(276, .None)
+    wide_hop3[275] = .Some(3)
+    env.sigs.slot = [0, 6]
+    env.sigs.edges[0] = wide_edges
+    env.sigs.edges[1] = wide_hop2
+    env.sigs.edges[2] = wide_hop3
+    env.sigs.edges[6] = [.Some(7)]
+    let at_255 = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: s255, .. } = at_255.types.nodes[0] else { assert false; return }
+    assert s255.slots == [0, 255]
+    assert blood.drive_core.slot_key(s255) is .Some
+    env.sigs.edges[6] = [.Some(5)]
+    let at_256 = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: s256, .. } = at_256.types.nodes[0] else { assert false; return }
+    assert s256.slots == [0, 256]
+    assert blood.drive_core.slot_key(s256) is .Some
+
+    // 3- and 4-hop paths with hops past 255 recover and pack in slot_key.
+    env.sigs.edges[6] = [.Some(2)]
+    let wide_three = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: s3w, .. } = wide_three.types.nodes[0] else { assert false; return }
+    assert s3w.slots == [0, 260, 300]
+    assert blood.drive_core.slot_key(s3w) is .Some
+    env.sigs.edges[6] = [.Some(3)]
+    let wide_four = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: s4w, .. } = wide_four.types.nodes[0] else { assert false; return }
+    assert s4w.slots == [0, 260, 300, 275]
+    assert blood.drive_core.slot_key(s4w) is .Some
+
+    // A wide 2-hop match still beats a deeper 4-hop path (shortest path wins).
+    env.sigs.edges[0][261] = .Some(3)
+    let prefer_two = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: s2p, .. } = prefer_two.types.nodes[0] else { assert false; return }
+    assert s2p.slots == [0, 261]
+
+    // 3-hop BFS shares the 65_536 probe budget with 2-hop: probe 65_536 hits, 65_537 stops.
+    let budget_root: Vec<Option<u32>> = Vec.filled(65_535, .None)
+    budget_root[0] = .Some(1)
+    env.sigs.edges[0] = budget_root
+    env.sigs.edges[1] = [.Some(2), .Some(3)]
+    env.sigs.edges[6] = [.Some(2)]
+    let deep_at_limit = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: sdl, .. } = deep_at_limit.types.nodes[0] else { assert false; return }
+    assert sdl.slots == [0, 0, 0]
+    env.sigs.edges[6] = [.Some(3)]
+    let deep_past_limit = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: sdp, .. } = deep_past_limit.types.nodes[0] else { assert false; return }
+    assert sdp.slots == [1, 0]
+
+    // Direct-root seeding skips a self-edge back to row 0 so row 1 keeps probe 65_536.
+    env.sigs.edges[0][0] = .Some(0)
+    env.sigs.edges[0][1] = .Some(1)
+    env.sigs.edges[1] = [.Some(2)]
+    env.sigs.edges[6] = [.Some(2)]
+    let seeded = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: sseed, .. } = seeded.types.nodes[0] else { assert false; return }
+    assert sseed.slots == [0, 1, 0]
+
+    // Two-hop probe accounting uses physical row length even when edge_lens truncates a row.
+    let trunc_root: Vec<Option<u32>> = Vec.filled(65_536, .None)
+    trunc_root[0] = .Some(1)
+    env.sigs.edges[0] = trunc_root
+    env.sigs.edge_lens = [65_535, 1, 1, 1, 1, 0, 1, 0]
+    let trunc_res = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: strunc, .. } = trunc_res.types.nodes[0] else { assert false; return }
+    assert strunc.slots == [1, 0]
+    env.sigs.edge_lens = []
+
+    // slot_index_fits boundary: edge 65_535 fits (and is probe 65_536); edge 65_536 does not.
+    let max_edges: Vec<Option<u32>> = Vec.filled(65_537, .None)
+    max_edges[65_535] = .Some(7)
+    max_edges[65_536] = .Some(5)
+    env.sigs.edges[0] = max_edges
+    env.sigs.edges[6] = [.Some(7)]
+    let at_max = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: smax, .. } = at_max.types.nodes[0] else { assert false; return }
+    assert smax.slots == [0, 65_535]
+    assert blood.drive_core.slot_key(smax) is .Some
+    env.sigs.edges[6] = [.Some(5)]
+    let past_max = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: spmax, .. } = past_max.types.nodes[0] else { assert false; return }
+    assert spmax.slots == [1, 0]
+
+    // Direct range is exclusive: [1, 0] -> row 6 (at index direct=1) is not rewritten to [1].
+    env.sigs.edges[0] = [.Some(1)]
+    env.sigs.edges[1] = [.Some(2)]
+    env.sigs.edges[2] = [.Some(3)]
+    env.sigs.edges[6] = [.Some(6)]
+    let cs_res = infer_evidence_ty(env, types, blood.Ordinal.of(1))
+    let .Named { slot: scs, .. } = cs_res.types.nodes[0] else { assert false; return }
+    assert scs.slots == [1u16, 0u16]
+
+    // 1-hop direct slot is preferred over a deeper path.
+    env.d.slots = [fx_slot(1), fx_slot(2)]
+    env.sigs.slot = [0, 2, 6]
+    env.sigs.edges[1] = [.Some(2)]
+    env.sigs.edges[6] = [.Some(2)]
+    let types2 = blood.Types {
+        nodes: [.Named { slot: blood.SlotPath { slots: [2, 0] }, args: [] }],
+    }
+    let one = infer_evidence_ty(env, types2, blood.Ordinal.of(0))
+    let .Named { slot: s1, .. } = one.types.nodes[0] else { assert false; return }
+    assert s1.slots == [1]
+
+    // Forwarded slot path stays untouched.
+    let fwd_types = blood.Types {
+        nodes: [.Named { slot: blood.SlotPath { slots: [2, 0], forwarded: true }, args: [] }],
+    }
+    let fwd = infer_evidence_ty(env, fwd_types, blood.Ordinal.of(0))
+    let .Named { slot: sf, .. } = fwd.types.nodes[0] else { assert false; return }
+    assert sf.slots == [2u16, 0u16]
+    assert sf.forwarded
 }
