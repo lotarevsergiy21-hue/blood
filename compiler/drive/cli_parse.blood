@@ -1182,11 +1182,27 @@ pub fn cli_usage() -> str {
 
 /// `blood --help-all`: every verb, grouped by task, one synopsis line each.
 pub fn cli_help_all() -> str {
+    cli_help_all_for_os(std.os.target())
+}
+
+/// Renders `blood --help-all` for `os`, annotating `daemon` where it is unavailable while keeping
+/// every `VERB_SPECS` entry listed.
+priv fn cli_help_all_for_os(os: std.os.Os) -> str {
     let out = HELP_USAGE
+    let mark_daemon = !daemon_is_supported_os(os)
     for g in HELP_GROUPS {
         out.push("\n${g.title}\n")
         for sp in help_group_verbs(g) {
-            if sp.args_help == "" { out.push("  blood ${sp.verb}\n") } else { out.push("  blood ${help_column(sp.verb, 16)}${sp.args_help}\n") }
+            let suffix = if mark_daemon && sp.kind is .Daemon {
+                " (Linux and macOS only)"
+            } else {
+                ""
+            }
+            if sp.args_help == "" {
+                out.push("  blood ${sp.verb}$suffix\n")
+            } else {
+                out.push("  blood ${help_column(sp.verb, 16)}${sp.args_help}$suffix\n")
+            }
         }
     }
     let globals = std.text.join(global_flag_helps(GlobalFlagScope {}), ", ")
@@ -1278,6 +1294,9 @@ priv fn verb_help_notes(word: str) -> Vec<str> {
         ]
         "pkg" => [
             "pkg does not open a store; --branch names pkg add's dependency git branch, and every other pkg subcommand rejects it.",
+        ]
+        "daemon" => [
+            "Requires Linux or macOS on a live filesystem.",
         ]
         "update" => [
             "Checks https://anoma.ly/release/blood/cli/stable.json on demand only (no background checks), sending only User-Agent and If-None-Match. Downloads from GitHub Releases and requires both SHA-256 digests to match.",

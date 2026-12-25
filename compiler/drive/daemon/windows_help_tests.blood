@@ -1,0 +1,90 @@
+/// Tests for daemon help annotation and `BLOOD_DAEMON=1` fallback notice outside Linux and macOS.
+namespace blood.drive
+
+priv fn daemon_windows_help_line(text: str, verb: str) -> str {
+    let prefix = "  blood $verb"
+    let n = prefix.len()
+    for line in text.split("\n") {
+        if line.starts_with(prefix) && (line.len() == n || line.byte(n) == ' ') {
+            return line.clone()
+        }
+    }
+    ""
+}
+
+priv fn daemon_windows_parse_cmd(args: Vec<str>) -> Command fails { CliError } {
+    parse_args(args, DRIVE_DEFAULT_DB, .Tty)?.cmd
+}
+
+test "help-all marks daemon as Linux and macOS only on unsupported platforms" {
+    let linux = cli_help_all_for_os(.Linux)
+    let macos = cli_help_all_for_os(.MacOs)
+    let windows = cli_help_all_for_os(.Windows)
+    let wasm = cli_help_all_for_os(.Wasm)
+
+    assert macos == linux
+    assert wasm == windows
+
+    let linux_daemon = daemon_windows_help_line(linux, "daemon")
+    assert linux_daemon != ""
+    assert !linux_daemon.contains("(Linux and macOS only)")
+
+    let windows_daemon = daemon_windows_help_line(windows, "daemon")
+    assert windows_daemon == "$linux_daemon (Linux and macOS only)"
+
+    let linux_lines = linux.split("\n")
+    let windows_lines = windows.split("\n")
+    assert windows_lines.len() == linux_lines.len()
+    let diff_count: u64 = 0
+    for i in 0..linux_lines.len() {
+        if linux_lines[i] != windows_lines[i] {
+            diff_count += 1
+            assert linux_lines[i] == linux_daemon
+        }
+    }
+    assert diff_count == 1
+
+    assert cli_help_all() == cli_help_all_for_os(std.os.target())
+    assert verb_help("daemon").contains("Requires Linux or macOS on a live filesystem.")
+
+    for i in 0..VERB_SPECS.len() {
+        assert daemon_windows_help_line(windows, VERB_SPECS[i].verb) != ""
+    }
+}
+
+test "BLOOD_DAEMON=1 emits an unsupported-platform note only for check and build" {
+    assert daemon_is_supported_os(.Linux)
+    assert daemon_is_supported_os(.MacOs)
+    assert !daemon_is_supported_os(.Windows)
+    assert !daemon_is_supported_os(.Wasm)
+
+    let check_cmd = daemon_windows_parse_cmd(["check"])?
+    let build_cmd = daemon_windows_parse_cmd(["build"])?
+    let build_dev_cmd = daemon_windows_parse_cmd(["build", "--dev"])?
+    let lint_cmd = daemon_windows_parse_cmd(["lint"])?
+    let std_store_cmd = daemon_windows_parse_cmd(["build", "--std-store", "store"])?
+
+    assert daemon_unsupported_note(.Linux, check_cmd, "1") is .None
+    assert daemon_unsupported_note(.Linux, build_cmd, "1") is .None
+    assert daemon_unsupported_note(.MacOs, check_cmd, "1") is .None
+    assert daemon_unsupported_note(.MacOs, build_cmd, "1") is .None
+
+    assert daemon_unsupported_note(.Windows, check_cmd, "1") == .Some(DAEMON_WIN_NOTE)
+    assert daemon_unsupported_note(.Windows, build_cmd, "1") == .Some(DAEMON_WIN_NOTE)
+    assert daemon_unsupported_note(.Windows, build_dev_cmd, "1") == .Some(DAEMON_WIN_NOTE)
+    assert DAEMON_WIN_NOTE.contains("Windows")
+    assert DAEMON_WIN_NOTE.contains("daemon")
+    assert DAEMON_WIN_NOTE.contains("BLOOD_DAEMON=1")
+    assert DAEMON_WIN_NOTE.contains("in process")
+    assert DAEMON_WIN_NOTE.ends_with("\n")
+
+    assert daemon_unsupported_note(.Windows, check_cmd, "") is .None
+    assert daemon_unsupported_note(.Windows, check_cmd, "0") is .None
+    assert daemon_unsupported_note(.Windows, check_cmd, "true") is .None
+    assert daemon_unsupported_note(.Windows, lint_cmd, "1") is .None
+    assert daemon_unsupported_note(.Windows, std_store_cmd, "1") is .None
+
+    assert daemon_unsupported_note(.Wasm, check_cmd, "1") == .Some(DAEMON_UNSUPPORTED_NOTE)
+    assert daemon_unsupported_note(.Wasm, build_cmd, "1") == .Some(DAEMON_UNSUPPORTED_NOTE)
+    assert daemon_unsupported_note(.Wasm, lint_cmd, "1") is .None
+}
