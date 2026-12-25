@@ -4219,10 +4219,37 @@ test "lsp_backend: go-to-definition skips comments and newlines in multiline dec
     assert lsp_find_selection_span(plain_multi, 0, "target", blood.lsp.ByteSpan.new(0, 40))
         == blood.lsp.ByteSpan.new(want_p, want_p + 6)
 
-    let delim_in_comment = "pub fn // target ( { : < = ;\n    /* target */\n    target() {}\n"
+    let delim_in_comment = "pub fn // target ( { : < = ;\n    /// target\n    target() {}\n"
     let want_d = lt_find_byte(delim_in_comment, "target()")
     assert lsp_find_selection_span(delim_in_comment, 0, "target", blood.lsp.ByteSpan.new(0, 80))
         == blood.lsp.ByteSpan.new(want_d, want_d + 6)
+
+    // Raw, block, and interpolated strings plus `')'` inside attributes stay inside the attribute.
+    let raw_attr = r##"@note(r#"a" ) target"#)
+pub fn other() {}
+"##
+    let raw_sig_lo = lt_find_byte(raw_attr, "pub fn other()")
+    let raw_sig_hi = raw_sig_lo + 17
+    assert lsp_find_selection_span(raw_attr, 0, "target", blood.lsp.ByteSpan.new(0, 80))
+        == blood.lsp.ByteSpan.new(raw_sig_lo, raw_sig_hi)
+
+    let block_attr = "@note(\"\"\"\n    \" ) target\n    \"\"\")\npub fn target() {}\n"
+    let want_b = lt_find_byte(block_attr, "target()")
+    assert lsp_find_selection_span(block_attr, 0, "target", blood.lsp.ByteSpan.new(0, 80))
+        == blood.lsp.ByteSpan.new(want_b, want_b + 6)
+
+    let interp_attr = "@note(\"hi $${f(\")\") } target\", ')')\npub fn other() {}\n"
+    let interp_sig_lo = lt_find_byte(interp_attr, "pub fn other()")
+    assert lsp_find_selection_span(interp_attr, 0, "target", blood.lsp.ByteSpan.new(0, 80))
+        == blood.lsp.ByteSpan.new(interp_sig_lo, interp_sig_lo + 17)
+
+    let raw_ident = "pub fn Point // match\n    .r#match() -> u64 { 1 }\n"
+    let want_ri = lt_find_byte(raw_ident, "r#match()")
+    assert lsp_find_selection_span(raw_ident, 0, "match", blood.lsp.ByteSpan.new(0, 80))
+        == blood.lsp.ByteSpan.new(want_ri, want_ri + 7)
+    let want_ri_lo = lt_find_byte(raw_ident, "Point")
+    assert lsp_find_selection_span(raw_ident, 0, "Point.match", blood.lsp.ByteSpan.new(0, 80))
+        == blood.lsp.ByteSpan.new(want_ri_lo, want_ri + 7)
 
     let method_multi = "pub fn Point // target\n    .target() -> u64 { 1 }\n"
     let want_m = lt_find_byte(method_multi, ".target()") + 1
