@@ -212,6 +212,66 @@ test "pkg_link_validate_spec checks @ rpath collisions in workspace root and ext
     }
 }
 
+test "pkg_link_validate_spec resolves '..' in macos @ rpath on the filesystem, not lexically" {
+    // Win32 folds '..' lexically before opening paths, matching a Windows-hosted linker.
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("rpath-dotdot")?
+        defer { std.os.remove_all(dir) ?? () }
+        let ws = "$dir/ws"
+        let member = "$ws/pkg/ui"
+        let cache = "$dir/cache"
+        let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let ext_tree = "$cache/$hex"
+        let bases: [str; 3] = [ws.clone(), member.clone(), ext_tree]
+        for base in bases {
+            std.os.mkdir_all("$base/lib")?
+            std.os.mkdir_all("$base/Frameworks")?
+        }
+        let disk = system_disk()
+        let ok_spec = LinkSpec {
+            ld_flags: [
+                "-Wl,-rpath,@loader_path/..",
+                "-Wl,-rpath,@executable_path/..",
+                "-Wl,-rpath,@rpath/..",
+                "-Wl,-rpath,@loader_path/../lib",
+                "-Wl,-rpath,@executable_path/../Frameworks",
+            ],
+        }
+        let _ = pkg_link_validate_spec(mut disk, ok_spec, ws, ".", .None)?
+        let _ = pkg_link_validate_spec(mut disk, ok_spec, ws, "pkg/ui", .None)?
+        let _ = pkg_link_validate_spec(mut disk, ok_spec, ws, ".blood/pkgs/$hex", .Some(cache))?
+
+        // A regular-file intermediate yields ENOTDIR, so '..' still cannot open a response file.
+        let sample = std.bytes.of_str("args\n")
+        std.os.replace_file("$member/executable_path", sample.view_of(), .RenameOnly)?
+        let file_spec = LinkSpec { ld_flags: ["-Wl,-rpath,@executable_path/../Frameworks"] }
+        let _ = pkg_link_validate_spec(mut disk, file_spec, ws, "pkg/ui", .None)?
+
+        // Real-directory and symlinked intermediates resolve '..' on the filesystem and stay
+        // refused (including when the target exists only beside the symlink target).
+        std.os.mkdir_all("$member/loader_path")?
+        std.os.mkdir_all("$dir/other/sub")?
+        std.os.replace_file("$dir/other/target", sample.view_of(), .RenameOnly)?
+        std.os.symlink("$dir/other/sub", "$member/rpath")?
+        let bad_specs = [
+            LinkSpec { ld_flags: ["-Wl,-rpath,@loader_path/.."] },
+            LinkSpec { ld_flags: ["-Wl,-rpath,@loader_path/../lib"] },
+            LinkSpec { ld_flags: ["-Wl,-rpath,@rpath/../target"] },
+        ]
+        for spec in bad_specs {
+            let refused = try {
+                let _ = pkg_link_validate_spec(mut disk, spec, ws, "pkg/ui", .None)?
+                false
+            } catch {
+                WorkspaceFault.Malformed { .. } => true
+                _ => ?
+            }
+            assert refused
+        }
+    }
+}
+
 test "a native link refuses dollar tokens in raw and escaped strings" {
     for p in [
         r"$ORIGIN",

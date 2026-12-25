@@ -185,7 +185,8 @@ priv fn pkg_link_check_rpath_collision(
     if !flag.starts_with("-Wl,-rpath,@") { return }
     let rel = flag[12u64..flag.len()].clone()
     if rel == "" { return }
-    for cand in [join_root_rel(root, rel), pkg_link_path(phys_root, phys_dir, rel)] {
+    let pkg_dir = pkg_link_path(phys_root, phys_dir, ".")
+    for cand in [join_root_rel(root, rel), join_root_rel(pkg_dir, rel)] {
         let hit = if disk.is_system() {
             link_response_file_present(cand)
         } else {
