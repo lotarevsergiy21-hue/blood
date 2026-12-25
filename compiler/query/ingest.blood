@@ -115,35 +115,48 @@ priv fn companion_origin_bytes(name: blood_core.DefName) -> [u8; 16] {
     blood.resolve.origin("${name.pkg}:${name.ns}", name.label, 2u32)
 }
 
+/// Nominal origin of a type, trait, or derived companion struct/enum declaration,
+/// requiring `d.kind` to agree with `tag` (`Impl` vs nominal type/trait).
+priv fn def_nominal_origin(
+    name: blood_core.DefName, tag: blood.codec.DefTag, d: blood.Def,
+) -> Option<blood.NominalOrigin> {
+    if tag is .Impl {
+        let .Impl { derive_site: .Some(site), .. } = d.kind else { return .None }
+        let comp = blood.ingest.parse_companion_derive_site(site)?
+        if comp.kind is .Struct | .Enum {
+            return .Some(blood.check.sn_origin(companion_origin_bytes(name)))
+        }
+        return .None
+    }
+    match d.kind {
+        .Struct { origin, .. } | .Enum { origin, .. }
+            | .Refined { origin, .. } | .Trait { origin, .. } => {
+            .Some(blood.check.sn_origin(origin))
+        }
+        _ => .None
+    }
+}
+
 pub fn MethodIndex.register(mut ix: MethodIndex, lin: blood.ingest.Lineage, name: blood_core.DefName, visibility: Visibility, form: blood.ingest.SlotForm, targets: Vec<blood.ingest.Target>) fails { QueryFault } {
     if form.canon.len() == 0 { fail QueryFault.Invalid }
-    let tag = blood.codec.def_tag_of(form.canon[0])
-    if tag is .Some(.Impl) {
+    let .Some(tag) = blood.codec.def_tag_of(form.canon[0]) else { return }
+    if tag is .Impl {
         if !blood.ingest.canon_has_companion_tag(form.canon.view_of()) { return }
         let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
-        let .Impl { derive_site: .Some(site), .. } = d.kind else { return }
-        let .Some(comp) = blood.ingest.parse_companion_derive_site(site) else { return }
-        if comp.kind is blood.OutKind.Struct || comp.kind is blood.OutKind.Enum {
-            let o = blood.check.sn_origin(companion_origin_bytes(name))
-            ix.origins.insert(lin, o)
-            if visibility is .Public { ix.owners.insert(name.clone(), o) }
-        }
+        let .Some(o) = def_nominal_origin(name, tag, d) else { return }
+        ix.origins.insert(lin, o)
+        if visibility is .Public { ix.owners.insert(name.clone(), o) }
         return
     }
-    if !(tag is .Some(.Trait) | .Some(.Struct) | .Some(.Enum) | .Some(.Refined)) { return }
+    if !(tag is .Trait | .Struct | .Enum | .Refined) { return }
     let d = blood.ingest.hydrate_slot_def(form, targets) ?? fail QueryFault.Invalid
-    match d.kind {
-        .Struct { origin, .. } | .Enum { origin, .. } | .Refined { origin, .. } => {
-            let o = blood.check.sn_origin(origin)
-            ix.origins.insert(lin, o)
-            if visibility is .Public { ix.owners.insert(name.clone(), o) }
-        }
-        .Trait { origin, ops, .. } => {
-            ix.origins.insert(lin, blood.check.sn_origin(origin))
-            ix.operations.insert(lin, [op.name.clone() for op in ops])
-            if visibility is .Public { let _ = ix.traits.insert(name.clone()) }
-        }
-        _ => fail QueryFault.Invalid
+    let o = def_nominal_origin(name, tag, d) ?? fail QueryFault.Invalid
+    ix.origins.insert(lin, o)
+    if d.kind is .Trait { ops, .. } {
+        ix.operations.insert(lin, [op.name.clone() for op in ops])
+        if visibility is .Public { let _ = ix.traits.insert(name.clone()) }
+    } else if visibility is .Public {
+        ix.owners.insert(name.clone(), o)
     }
 }
 
@@ -215,11 +228,20 @@ priv fn companion_buckets(ix: MethodIndex, pkg: str, owner: str, member: str) ->
             ImplHead.from_origin(origin)
         }
     }
-    let buckets: Vec<blood_core.ContentDigest> = [method_bucket(member, qt_head_digest(receiver)).id()]
     if kind is .Builtin { head } {
-        buckets.push(CandidateBucket.id(.OpenDot { op: member.clone() }))
-        if head is .Slice { buckets.push(method_bucket(member, qt_head_digest(.Array)).id()) }
+        return builtin_companion_buckets(head, member)
     }
+    [method_bucket(member, qt_head_digest(receiver)).id()]
+}
+
+priv fn builtin_companion_buckets(
+    head: blood.DotBuiltin, member: str,
+) -> Vec<blood_core.ContentDigest> {
+    let buckets: Vec<blood_core.ContentDigest> = [
+        method_bucket(member, qt_head_digest(builtin_head(head))).id(),
+        CandidateBucket.id(.OpenDot { op: member.clone() }),
+    ]
+    if head is .Slice { buckets.push(method_bucket(member, qt_head_digest(.Array)).id()) }
     buckets
 }
 
@@ -481,6 +503,12 @@ priv fn packed_def_content_refs_any(
     form_sidecar_pinned_matches(bytes[form_start..form_end], n_slots, want_stems, sets.stems)?
 }
 
+/// Decode the package trust byte from a non-empty sealed form envelope header.
+priv fn form_trust(form: [u8]) -> blood.PackageTrust fails { blood_core.ReadFault } {
+    if form.len() == 0 { fail blood_core.ReadFault.Inconsistent }
+    decode_answer<blood.PackageTrust>([form[0] & FORM_REALM_MASK])?
+}
+
 /// Decode `content` and keep the validated trailing bucket list so callers parse `form_buckets`
 /// once while still verifying `content.slots` against `sidecar.kinds` in the same order.
 priv fn decode_form_with_buckets(move name: blood_core.DefName, content: blood_core.DefContent) -> (MemberInput, Vec<blood_core.ContentDigest>) fails { blood_core.ReadFault } {
@@ -489,7 +517,7 @@ priv fn decode_form_with_buckets(move name: blood_core.DefName, content: blood_c
         ?? fail blood_core.ReadFault.Inconsistent
     let visibility: Visibility = if (bytes[0] & FORM_FLAG_PRIVATE) != 0 { .Private } else { .Public }
     let batch: FormBatch = if (bytes[0] & FORM_FLAG_TEST_BATCH) != 0 { .Test } else { .Ordinary }
-    let trust = decode_answer<blood.PackageTrust>([bytes[0] & FORM_REALM_MASK])?
+    let trust = form_trust(bytes)?
     let form = blood.ingest.slot_form_decode_view(bytes[1..cut]) ?? fail blood_core.ReadFault.Inconsistent
     let sidecar = decode_answer<FormSidecar>(bytes[cut..side_end])?
     if sidecar.version != FORM_VERSION || sidecar.kinds.len() != form.slots.len() { fail blood_core.ReadFault.Inconsistent }
