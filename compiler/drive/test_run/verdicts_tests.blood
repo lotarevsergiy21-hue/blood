@@ -681,6 +681,7 @@ test "K2 verdicts: -isystem flags, toolchain env knobs, PATH reorder and K2Verdi
         let knobs: Vec<str> = [
             "SDKROOT", "INCLUDE", "LIBRARY_PATH", "TOOLCHAINS", "COMPILER_PATH",
             "GCC_EXEC_PREFIX", "SOURCE_DATE_EPOCH", "CC", "CFLAGS", "LDFLAGS",
+            "CLANG_NO_DEFAULT_CONFIG", "CLANG_CONFIG_PATH",
         ]
         let saved_names = knobs.clone()
         for k in blood.emit.NATIVE_SCRUBBED_ENV { saved_names.push(k.clone()) }
