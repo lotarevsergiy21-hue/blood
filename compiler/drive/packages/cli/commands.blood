@@ -184,6 +184,7 @@ priv struct PkgRemovePrepared {
     priv before_members: Vec<blood.drive_core.PkgFound>
     priv root_name: str
     priv outcome: blood.drive_core.ManifestEditOutcome
+    priv extra_edits: Vec<PkgCommitTarget>
     priv ws_override: blood.drive_core.ManifestWorkspaceOverride
     priv all_local: Vec<blood.drive_core.PkgFound>
     priv had_lock: bool
@@ -191,6 +192,55 @@ priv struct PkgRemovePrepared {
     priv prior_lock: blood.drive_core.PackageLock
     priv ws_guards: Vec<PkgFileGuard>
     priv exp_dirs: Option<Vec<str>>
+}
+
+priv fn pkg_cli_has_grant_for(grants: Vec<blood.drive_core.Grant>, dep_name: str) -> bool {
+    for g in grants {
+        if g.via.len() > 0 && g.via[0] == dep_name { return true }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum PkgManifestKind { Package, Workspace }
+
+priv fn pkg_cli_prune_grants_text(
+    kind: PkgManifestKind,
+    path: str,
+    src: str,
+    dep_name: str,
+) -> blood.drive_core.ManifestEditOutcome fails { PkgFault } {
+    let fallback = match kind {
+        .Package => "not a `Package { .. }` value"
+        .Workspace => "not a `Workspace { .. }` value"
+    }
+    try { blood.drive_core.manifest_remove_grants_for(src, dep_name)? } catch {
+        blood.Rejected { diags } => fail pkg_cli_rejected_err(path, src, diags, fallback)
+        err => fail pkg_cli_manifest_err(path, src, err)
+    }
+}
+
+priv fn pkg_cli_decode_workspace(
+    path: str,
+    src: str,
+) -> blood.drive_core.WorkspaceManifest fails { PkgFault } {
+    try { blood.drive_core.pkg_workspace_decode(src)? } catch {
+        blood.Rejected { diags } => {
+            fail pkg_cli_rejected_err(path, src, diags, "not a `Workspace { .. }` value")
+        }
+        err => fail pkg_cli_manifest_err(path, src, err)
+    }
+}
+
+priv fn pkg_cli_find_snapshot_text(
+    files: Vec<blood.drive_core.ManifestFileSnapshot>,
+    target_key: str,
+) -> Option<(str, str)> {
+    for f in files {
+        if f.path == "" || pkg_cli_path_key(f.path) != target_key { continue }
+        if f.text is .Some(text) { return .Some((f.path.clone(), text.clone())) }
+    }
+    .None
 }
 
 priv fn pkg_cli_prepare_remove_with(
@@ -230,14 +280,117 @@ priv fn pkg_cli_prepare_remove_with(
     } catch {
         err => fail pkg_workspace_fault(err)
     }
+    let extra_edits: Vec<PkgCommitTarget> = []
+    let still_declared = pkg_cli_has_dep(ws_override.grant.deps, req.name)
+        || pkg_cli_has_dep(ws_override.grant.test_deps, req.name)
+    if !still_declared {
+        let pruned_any = false
+        if pkg_cli_has_grant_for(edited_pkg.grants, req.name) {
+            let pruned = pkg_cli_prune_grants_text(.Package, manifest_path, outcome.text, req.name)?
+            if pruned.changed {
+                outcome = pruned
+                edited_pkg = pkg_cli_decode_manifest(
+                    manifest_path,
+                    outcome.text,
+                    "edited manifest is not a `Package { .. }` value",
+                )?
+                pruned_any = true
+            }
+        }
+        let clean_ws = pkg_cli_clean_root(ws_root)
+        let manifest_key = pkg_cli_path_key(manifest_path)
+        let root_has_grant = match snap.root_pkg {
+            .Some(rp) => pkg_cli_has_grant_for(rp.grants, req.name)
+            .None => false
+        }
+        let is_root_target = ws_override.target_dir == "." || ws_override.target_dir == ""
+        if in_ws && !is_root_target && root_has_grant {
+            let root_path = pkg_cli_join(clean_ws, "package.blood")
+            let root_key = pkg_cli_path_key(root_path)
+            if root_key != manifest_key {
+                let .Some((rp_path, rp_text)) = pkg_cli_find_snapshot_text(snap.files, root_key)
+                    else { fail PkgFault { why: "missing snapshot for $root_path" } }
+                let pruned = pkg_cli_prune_grants_text(.Package, rp_path, rp_text, req.name)?
+                if pruned.changed {
+                    let next_root = pkg_cli_decode_manifest(
+                        rp_path,
+                        pruned.text,
+                        "edited manifest is not a `Package { .. }` value",
+                    )?
+                    for i in 0..snap.found.len() {
+                        let d = snap.found[i].dir
+                        if d == "." || d == "" {
+                            snap.found[i].manifest = next_root.clone()
+                        }
+                    }
+                    snap.root_pkg = .Some(next_root)
+                    extra_edits.push(PkgCommitTarget {
+                        path: rp_path,
+                        orig: .Some(pkg_cli_bytes(rp_text)),
+                        next: pkg_cli_bytes(pruned.text),
+                    })
+                    pruned_any = true
+                }
+            }
+        }
+        if in_ws && pkg_cli_has_grant_for(snap.ws_grants, req.name) {
+            let ws_expected = pkg_cli_join(clean_ws, "workspace.blood")
+            let ws_key = pkg_cli_path_key(ws_expected)
+            if ws_key != manifest_key {
+                let .Some((ws_path, ws_text)) = pkg_cli_find_snapshot_text(snap.files, ws_key)
+                    else { fail PkgFault { why: "missing snapshot for $ws_expected" } }
+                let pruned = pkg_cli_prune_grants_text(.Workspace, ws_path, ws_text, req.name)?
+                if pruned.changed {
+                    let next_ws = pkg_cli_decode_workspace(ws_path, pruned.text)?
+                    snap.ws_grants = next_ws.grants
+                    extra_edits.push(PkgCommitTarget {
+                        path: ws_path,
+                        orig: .Some(pkg_cli_bytes(ws_text)),
+                        next: pkg_cli_bytes(pruned.text),
+                    })
+                    pruned_any = true
+                }
+            }
+        }
+        if pruned_any {
+            ws_override = try {
+                blood.drive_core.manifest_workspace_override_snapshot(
+                    ws_root,
+                    snap,
+                    manifest_path,
+                    edited_pkg,
+                )?
+            } catch {
+                err => fail pkg_workspace_fault(err)
+            }
+        }
+    }
     let all_local = blood.drive_core.manifest_all_local(ws_override.found, ws_override.root_pkg)
     let (had_lock, prior_text, prior_lock) = pkg_cli_read_opt_lock_with(lock_path)?
     let (ws_guards, exp_dirs): (Vec<PkgFileGuard>, Option<Vec<str>>) = if capture_guards {
-        pkg_cli_guards_from_snapshot(snap, [manifest_path.clone(), lock_path.clone()])
+        let skip_paths: Vec<str> = [manifest_path.clone(), lock_path.clone()]
+        for edit in extra_edits {
+            skip_paths.push(edit.path.clone())
+        }
+        pkg_cli_guards_from_snapshot(snap, skip_paths)
     } else {
         ([], Option.None)
     }
-    PkgRemovePrepared { orig_manifest, in_ws, before_members, root_name, outcome, ws_override, all_local, had_lock, prior_text, prior_lock, ws_guards, exp_dirs }
+    PkgRemovePrepared {
+        orig_manifest,
+        in_ws,
+        before_members,
+        root_name,
+        outcome,
+        extra_edits,
+        ws_override,
+        all_local,
+        had_lock,
+        prior_text,
+        prior_lock,
+        ws_guards,
+        exp_dirs,
+    }
 }
 
 priv fn pkg_cli_prepare_remove(
@@ -268,6 +421,7 @@ priv fn exec_pkg_remove(start_dir: str, req: PkgRemoveRequest, frozen: bool, fmt
         let before_members = prep.before_members
         let root_name = prep.root_name
         let outcome = prep.outcome
+        let extra_edits = prep.extra_edits
         let ws_override = prep.ws_override
         let all_local = prep.all_local
         let had_lock = prep.had_lock
@@ -307,10 +461,55 @@ priv fn exec_pkg_remove(start_dir: str, req: PkgRemoveRequest, frozen: bool, fmt
         let write_new_lock = !had_lock && lock.deps.len() > 0
         let lock_changed = write_new_lock || (had_lock && new_lock_text != prior_text)
         let delta = if had_lock || write_new_lock { pkg_cli_diff_lock(prior_lock, lock) } else { PkgLockDelta { added: [], updated: [], removed: [] } }
+        let manifest_changed = outcome.changed || extra_edits.len() > 0
         if !req.dry_run {
-            pkg_cli_commit_files(ws_root, manifest_path, .Some(orig_manifest), pkg_cli_bytes(outcome.text), outcome.changed, lock_path, orig_lock, pkg_cli_bytes(new_lock_text), lock_changed, ws_guards, exp_dirs)?
+            if extra_edits.len() == 0 {
+                pkg_cli_commit_files(
+                    ws_root,
+                    manifest_path,
+                    .Some(orig_manifest),
+                    pkg_cli_bytes(outcome.text),
+                    outcome.changed,
+                    lock_path,
+                    orig_lock,
+                    pkg_cli_bytes(new_lock_text),
+                    lock_changed,
+                    ws_guards,
+                    exp_dirs,
+                )?
+            } else {
+                let targets: Vec<PkgCommitTarget> = [PkgCommitTarget {
+                    path: manifest_path.clone(),
+                    orig: .Some(orig_manifest),
+                    next: pkg_cli_bytes(outcome.text),
+                }]
+                let guards = ws_guards
+                for edit in move extra_edits {
+                    targets.push(move edit)
+                }
+                if lock_changed {
+                    targets.push(PkgCommitTarget {
+                        path: lock_path.clone(),
+                        orig: orig_lock,
+                        next: pkg_cli_bytes(new_lock_text),
+                    })
+                } else {
+                    guards.push(PkgFileGuard { path: lock_path.clone(), expected: orig_lock })
+                }
+                pkg_cli_commit_targets(ws_root, targets, guards, exp_dirs)?
+            }
         }
-        pkg_cli_render_mutate("remove", req.dry_run, outcome.changed, lock_changed, req.name, "", delta, fmt, false)
+        pkg_cli_render_mutate(
+            "remove",
+            req.dry_run,
+            manifest_changed,
+            lock_changed,
+            req.name,
+            "",
+            delta,
+            fmt,
+            false,
+        )
     } catch {
         PkgFault { why } => pkg_cli_err("remove", fmt, why)
     }

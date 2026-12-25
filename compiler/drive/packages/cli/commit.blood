@@ -822,6 +822,87 @@ pub fn pkg_cli_verify_snapshot(
     })?
 }
 
+priv struct PkgCommitTarget {
+    priv path: str
+    priv orig: Option<Vec<u8>>
+    priv next: Vec<u8>
+}
+
+priv fn pkg_cli_rollback_targets(
+    targets: Vec<PkgCommitTarget>,
+    count: u64,
+    move why: str,
+) needs { PkgCommitStore } fails { PkgFault } {
+    let rb_errs: Vec<str> = []
+    let i = count
+    while i > 0 {
+        i -= 1
+        try {
+            pkg_cli_restore_opt(targets[i].path, targets[i].orig, targets[i].next)?
+        } catch {
+            PkgFault { why: rb } => rb_errs.push("${targets[i].path}: $rb")
+        }
+    }
+    if rb_errs.len() > 0 {
+        fail PkgFault { why: "$why (also failed to roll back ${std.text.join(rb_errs, "; ")})" }
+    }
+    fail PkgFault { why }
+}
+
+priv fn pkg_cli_commit_targets_with(
+    ws_root: str,
+    targets: Vec<PkgCommitTarget>,
+    extra_guards: Vec<PkgFileGuard>,
+    expected_member_dirs: Option<Vec<str>>,
+) needs { PkgCommitStore } fails { PkgFault } {
+    if targets.len() == 0 { return }
+    pkg_cli_check_member_dirs(ws_root, expected_member_dirs)?
+    let seen = Set.new<str>()
+    for t in targets {
+        if t.path == "" { fail PkgFault { why: "empty commit target path" } }
+        if !seen.insert_str_view(pkg_cli_path_key(t.path)) {
+            fail PkgFault { why: "duplicate commit target path: ${t.path}" }
+        }
+    }
+    for g in extra_guards {
+        if g.path == "" { continue }
+        if !seen.insert_str_view(pkg_cli_path_key(g.path)) { continue }
+        pkg_cli_check_snapshot(g.path, g.expected)?
+    }
+    for i in 1..targets.len() {
+        pkg_cli_check_snapshot(targets[i].path, targets[i].orig)?
+    }
+    pkg_cli_check_snapshot(targets[0].path, targets[0].orig)?
+    for i in 0..targets.len() {
+        if i > 0 {
+            try {
+                pkg_cli_check_snapshot(targets[i].path, targets[i].orig)?
+            } catch {
+                PkgFault { why } => pkg_cli_rollback_targets(targets, i, move why)?
+            }
+        }
+        try {
+            PkgCommitStore.replace(targets[i].path, targets[i].next)?
+        } catch {
+            PkgFault { why } => pkg_cli_rollback_targets(targets, i + 1, move why)?
+        }
+    }
+}
+
+priv fn pkg_cli_commit_targets(
+    ws_root: str,
+    targets: Vec<PkgCommitTarget>,
+    extra_guards: Vec<PkgFileGuard>,
+    expected_member_dirs: Option<Vec<str>>,
+) needs { std.os.Libc } fails { PkgFault } {
+    if targets.len() == 0 { return }
+    pkg_with_commit_lock(ws_root, || {
+        provide { SystemPkgCommitStore } {
+            pkg_cli_commit_targets_with(ws_root, targets, extra_guards, expected_member_dirs)?
+        }
+    })?
+}
+
 pub fn pkg_cli_commit_files(
     ws_root: str,
     manifest_path: str,

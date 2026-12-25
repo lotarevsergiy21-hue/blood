@@ -404,13 +404,24 @@ priv fn me_append_container(src: str, container: MeSpan, spans: Vec<MeSpan>, ent
     else { me_splice(src, lo2, hi2, r2, container.raw, field)? }
 }
 
-priv fn me_remove_from_list(src: str, ls: MeSpan, items: Vec<MeDepItem>, idx: u64, eol: str, field: str) -> str fails { ManifestError } {
+priv fn me_remove_from_list(
+    src: str,
+    ls: MeSpan,
+    items: Vec<MeSpan>,
+    idx: u64,
+    eol: str,
+    field: str,
+) -> str fails { ManifestError } {
     let n = items.len()
-    let item = items[idx].span
+    let item = items[idx]
     let close = ls.hi - 1u64
-    let next_bound = if idx + 1u64 < n { items[idx + 1u64].span.lo } else { close }
+    let next_bound = if idx + 1 < n { items[idx + 1].lo } else { close }
     let after_comma = me_find_comma(src, item.hi, next_bound)
-    let before_comma: Option<u64> = if idx > 0 { me_find_comma(src, items[idx - 1u64].span.hi, item.lo) } else { .None }
+    let before_comma: Option<u64> = if idx > 0 {
+        me_find_comma(src, items[idx - 1].hi, item.lo)
+    } else {
+        .None
+    }
     let starts_line = me_only_hspace_before(src, item.lo)
     let owns_end = me_own_line_end(src, item.hi, next_bound)
     let owns_line = me_has_newline(src, ls.lo, ls.hi) && starts_line && (owns_end is .Some(_))
@@ -655,9 +666,118 @@ pub fn manifest_remove_dep(src: str, name: str, field: DepListField) -> Manifest
     }
     let .Some(ls) = info.target_list else { return ManifestEditOutcome { text: src.clone(), changed: false } }
     let .Some(idx) = me_find_dep(info.target_items, name) else { return ManifestEditOutcome { text: src.clone(), changed: false } }
-    let out = me_remove_from_list(src, ls, info.target_items, idx, me_eol(src), fname)?
+    let spans: Vec<MeSpan> = [it.span for it in info.target_items]
+    let out = me_remove_from_list(src, ls, spans, idx, me_eol(src), fname)?
     let _ = me_parse_and_validate(out, fname)?
     ManifestEditOutcome { text: out, changed: true }
+}
+
+priv struct MeGrantsList {
+    priv span: MeSpan
+    priv items: Vec<MeSpan>
+    priv last_match: Option<u64>
+}
+
+priv fn me_decode_manifest_root(src: str, tag: str) fails { blood.Rejected, ManifestError } {
+    if tag == "Workspace" {
+        let _ = pkg_workspace_decode(src)?
+    } else {
+        let _ = pkg_decode(src)?
+    }
+}
+
+priv fn me_find_grants_list(
+    src: str,
+    tree: blood.Surface,
+    fields: Vec<blood.SurfaceExprField>,
+    root_dep: str,
+) -> Option<MeGrantsList> fails { ManifestError } {
+    let .Some(list_id) = pkg_field(fields, "grants") else { return .None }
+    let le = tree.exprs[list_id.index()]
+    let ls = me_span_bounds(src, le.span, "grants")?
+    if ls.hi < ls.lo + 2 || src.byte(ls.lo) != '[' || src.byte(ls.hi - 1) != ']' {
+        fail ManifestError.WrongShape {
+            at: le.span,
+            field: "grants",
+            want: "a bracketed list of Grant",
+        }
+    }
+    let item_ids: Vec<blood.SurfaceExprId> = match le.kind {
+        .List { items } => items.clone()
+        _ => fail ManifestError.WrongShape {
+            at: le.span,
+            field: "grants",
+            want: "a bracketed list of Grant",
+        }
+    }
+    let spans: Vec<MeSpan> = []
+    let last_match: Option<u64> = .None
+    let item_prev = ls.lo + 1
+    for it in item_ids {
+        let ie = tree.exprs[it.index()]
+        let ispan = me_span_bounds(src, ie.span, "grants")?
+        if ispan.lo < item_prev || ispan.hi > ls.hi - 1
+            || ispan.hi <= ispan.lo || src.byte(ispan.hi - 1) != '}' {
+            fail ManifestError.WrongShape { at: ie.span, field: "grants", want: "a Grant entry" }
+        }
+        let parsed = pkg_grant_value(tree, it)?
+        if parsed.via.len() > 0 && parsed.via[0] == root_dep {
+            last_match = .Some(spans.len())
+        }
+        spans.push(ispan)
+        item_prev = ispan.hi
+    }
+    .Some(MeGrantsList { span: ls, items: spans, last_match })
+}
+
+/// Remove every `Grant` whose `via` starts at `root_dep` from `grants` in a `Package { .. }`
+/// or `Workspace { .. }` manifest while preserving surrounding formatting and comments.
+/// Returns `changed: false` with byte-identical `text` when `grants` is absent or none match.
+/// Validates the full manifest and rejects empty `root_dep` before returning, including no-ops.
+pub fn manifest_remove_grants_for(
+    src: str,
+    root_dep: str,
+) -> ManifestEditOutcome fails { blood.Rejected, ManifestError } {
+    let (init_tree, init_root) = blood.parse_data_expr(src)?
+    let init_expr = init_tree.exprs[init_root.index()]
+    let (tag, init_fields) = pkg_tag(init_tree, init_root)?
+    if tag != "Workspace" && tag != "Package" {
+        fail ManifestError.ExpectedTag { at: init_expr.span, want: "Workspace or Package" }
+    }
+    me_decode_manifest_root(src, tag)?
+    if root_dep == "" {
+        fail ManifestError.WrongShape {
+            at: init_expr.span,
+            field: "root_dep",
+            want: "a non-empty dependency name",
+        }
+    }
+    let .Some(found) = me_find_grants_list(src, init_tree, init_fields, root_dep)? else {
+        return ManifestEditOutcome { text: src.clone(), changed: false }
+    }
+    let .Some(first_idx) = found.last_match else {
+        return ManifestEditOutcome { text: src.clone(), changed: false }
+    }
+    let eol = me_eol(src)
+    let cur = me_remove_from_list(src, found.span, found.items, first_idx, eol, "grants")?
+    let prev_count = found.items.len()
+    loop {
+        let (tree, root) = blood.parse_data_expr(cur)?
+        let (_, fields) = pkg_tag(tree, root)?
+        let .Some(next) = me_find_grants_list(cur, tree, fields, root_dep)? else { break }
+        let .Some(next_idx) = next.last_match else { break }
+        if next.items.len() >= prev_count {
+            fail ManifestError.WrongShape {
+                at: next.span.raw,
+                field: "grants",
+                want: "a removable Grant entry",
+            }
+        }
+        prev_count = next.items.len()
+        cur = me_remove_from_list(cur, next.span, next.items, next_idx, eol, "grants")?
+    }
+    me_decode_manifest_root(cur, tag)?
+    ManifestEditOutcome { text: cur, changed: true }
 }
 
 /// Parse a manifest capability word (accepting an optional leading `.') through `PKG_CAPS`.

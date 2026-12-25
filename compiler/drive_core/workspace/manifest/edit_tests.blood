@@ -1438,3 +1438,94 @@ test "manifest_validate_local_graph allows test_caps on local test_deps for targ
         Option.None => assert false
     }
 }
+
+test "manifest_remove_grants_for prunes matching grants in Package and Workspace manifests" {
+    let absent = "Package { name: \"app\" }\n"
+    let r_absent = manifest_remove_grants_for(absent, "http")?
+    assert !r_absent.changed
+    assert r_absent.text == absent
+
+    let pkg = """
+        Package {
+            name: "app"
+            grants: [
+                // keep header
+                Grant { via: ["http", "schedule"], caps: [.Clock] } // drop
+                Grant { via: ["other", "http", "tls"], caps: [.Fs] }
+                Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+            ]
+        }
+        """
+    let r_pkg = manifest_remove_grants_for(pkg, "http")?
+    assert r_pkg.changed
+    let want_pkg = """
+        Package {
+            name: "app"
+            grants: [
+                // keep header
+                Grant { via: ["other", "http", "tls"], caps: [.Fs] }
+            ]
+        }
+        """
+    assert r_pkg.text == want_pkg
+
+    let r_noop = manifest_remove_grants_for(r_pkg.text, "http")?
+    assert !r_noop.changed
+    assert r_noop.text == r_pkg.text
+
+    let all_gone = "Package { name: \"app\", grants: ["
+    all_gone.push("Grant { via: [\"http\", \"a\"], caps: [.Clock] }, ")
+    all_gone.push("Grant { via: [\"http\", \"b\"], caps: [.Fs] }] }\n")
+    let r_all = manifest_remove_grants_for(all_gone, "http")?
+    assert r_all.changed
+    assert r_all.text == "Package { name: \"app\", grants: [] }\n"
+
+    let ws = """
+        Workspace {
+            members: ["a"]
+            grants: [
+                Grant { via: ["http", "tls"], caps: [.Fs] },
+                Grant { via: ["other", "net"], caps: [.Net] },
+            ]
+        }
+        """
+    let r_ws = manifest_remove_grants_for(ws, "http")?
+    assert r_ws.changed
+    let want_ws = """
+        Workspace {
+            members: ["a"]
+            grants: [
+                Grant { via: ["other", "net"], caps: [.Net] },
+            ]
+        }
+        """
+    assert r_ws.text == want_ws
+
+    let bad_empty = try {
+        let _ = manifest_remove_grants_for(absent, "")?
+        false
+    } catch {
+        ManifestError.WrongShape { field, .. } => field == "root_dep"
+        _ => ?
+    }
+    assert bad_empty
+
+    let bad_tag = try {
+        let _ = manifest_remove_grants_for("Lock { deps: [] }\n", "http")?
+        false
+    } catch {
+        ManifestError.ExpectedTag => true
+        _ => ?
+    }
+    assert bad_tag
+
+    let bad_grant = "Package { name: \"app\", grants: [Grant { via: [\"only\"], caps: [.Fs] }] }\n"
+    let bad_malformed = try {
+        let _ = manifest_remove_grants_for(bad_grant, "http")?
+        false
+    } catch {
+        ManifestError.WrongShape => true
+        _ => ?
+    }
+    assert bad_malformed
+}

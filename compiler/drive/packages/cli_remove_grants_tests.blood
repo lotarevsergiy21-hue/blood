@@ -1,0 +1,391 @@
+/// Regression tests for pruning transitive grants rooted at a removed dependency.
+namespace blood.drive
+
+priv fn remove_grants_init_repo(
+    root: str,
+    name: str,
+    manifest: str,
+    body: str,
+    tag: str,
+) -> str needs { std.os.Libc, std.test.Asserts } fails { PkgFault } {
+    let dir = "$root/$name"
+    provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(dir) ?? { assert false; () } }
+    pf_write("$dir/package.blood", manifest)
+    pf_write("$dir/main.blood", body)
+    let _ = git_cache_git(["init", "-q", "-b", "main", "--", dir.clone()])?
+    let _ = git_cache_git(["-C", dir.clone(), "add", "--", "."])?
+    let _ = git_cache_git([
+        "-C", dir.clone(),
+        "-c", "user.name=fixture",
+        "-c", "user.email=fixture@example.test",
+        "-c", "commit.gpgsign=false",
+        "commit", "-q", "-m", tag.clone(),
+    ])?
+    let _ = git_cache_git(["-C", dir.clone(), "-c", "tag.gpgsign=false", "tag", tag.clone()])?
+    dir
+}
+
+priv fn remove_grants_git_dep(name: str, url: str, caps: str) -> str {
+    "Dep { name: \"$name\", source: .Git { url: \"$url\", tag: \"v0.1.0\" }, caps: $caps }"
+}
+
+priv fn remove_grants_setup_repos(
+    root: str,
+) -> (str, str) needs { std.os.Libc, std.test.Asserts } fails { PkgFault } {
+    let leaf = remove_grants_init_repo(
+        root,
+        "leaf",
+        "Package { name: \"leaf\", version: \"0.1.0\", caps: [.Clock] }\n",
+        "namespace leaf\npub fn tick() -> u64 { 1 }\n",
+        "v0.1.0",
+    )?
+    let leaf2 = remove_grants_init_repo(
+        root,
+        "leaf_fs",
+        "Package { name: \"leaf_fs\", version: \"0.1.0\", caps: [.Fs] }\n",
+        "namespace leaf_fs\npub fn open_ok() -> u64 { 2 }\n",
+        "v0.1.0",
+    )?
+    let d_leaf = remove_grants_git_dep("leaf", "file://$leaf", "[.Clock]")
+    let d_leaf2 = remove_grants_git_dep("leaf_fs", "file://$leaf2", "[.Fs]")
+    let mid_manifest = """
+        Package {
+            name: "mid"
+            version: "0.1.0"
+            deps: [
+                $d_leaf
+                $d_leaf2
+            ]
+        }
+        """
+    let mid = remove_grants_init_repo(
+        root,
+        "mid",
+        mid_manifest,
+        "namespace mid\npub fn run() -> u64 { 3 }\n",
+        "v0.1.0",
+    )?
+    let keep_leaf = remove_grants_init_repo(
+        root,
+        "keep_leaf",
+        "Package { name: \"keep_leaf\", version: \"0.1.0\", caps: [.Net] }\n",
+        "namespace keep_leaf\npub fn ping() -> u64 { 4 }\n",
+        "v0.1.0",
+    )?
+    let d_keep = remove_grants_git_dep("keep_leaf", "file://$keep_leaf", "[.Net]")
+    let other_manifest = """
+        Package {
+            name: "other"
+            version: "0.1.0"
+            deps: [
+                $d_keep
+            ]
+        }
+        """
+    let other = remove_grants_init_repo(
+        root,
+        "other",
+        other_manifest,
+        "namespace other\npub fn serve() -> u64 { 5 }\n",
+        "v0.1.0",
+    )?
+    ("file://$mid", "file://$other")
+}
+
+priv fn remove_grants_env(name: str) -> str needs { std.os.Libc } {
+    provide { std.sys.SystemEnv } { std.sys.Env.var(name) } ?? ""
+}
+
+test "blood pkg remove prunes grants rooted at removed deps and test_deps" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-rm-grants")?
+        defer { pf_cleanup(root) }
+        let old_cache = remove_grants_env("BLOOD_PKG_CACHE")
+        let old_local = remove_grants_env("BLOOD_PKG_ALLOW_LOCAL")
+        let old_git = remove_grants_env("BLOOD_GIT")
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$root/cache")
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
+        blood.drive_core.host_setenv("BLOOD_GIT", "")
+        defer {
+            blood.drive_core.host_setenv("BLOOD_PKG_CACHE", old_cache)
+            blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", old_local)
+            blood.drive_core.host_setenv("BLOOD_GIT", old_git)
+        }
+
+        let (mid_url, other_url) = remove_grants_setup_repos(root)?
+        let d_mid = remove_grants_git_dep("mid", mid_url, "[.Clock, .Fs]")
+        let d_other = remove_grants_git_dep("other", other_url, "[.Net]")
+
+        // Standalone package: two grants rooted at `mid`, one rooted at `other` (in test_deps).
+        let app = "$root/app"
+        std.sys.Fs.make_dir_all(app)?
+        let app_manifest = """
+            Package {
+                name: "app"
+                deps: [
+                    $d_mid
+                ]
+                test_deps: [
+                    $d_other
+                ]
+                grants: [
+                    Grant { via: ["mid", "leaf"], caps: [.Clock] }
+                    Grant { via: ["mid", "leaf_fs"], caps: [.Fs] }
+                    Grant { via: ["other", "keep_leaf"], caps: [.Net] }
+                ]
+            }
+            """
+        pf_write("$app/package.blood", app_manifest)
+        let lock_res = exec_pkg_from_with_opts(app, .Lock, false, false, .Compact)
+        assert lock_res.code == 0
+
+        // Dry-run succeeds without altering the manifest or lockfile.
+        let lock_before = git_cache_read_file("$app/package.lock")?
+        let dry_res = exec_pkg_from_with_opts(
+            app,
+            .Remove { req: PkgRemoveRequest { name: "mid", dry_run: true } },
+            false,
+            false,
+            .Compact,
+        )
+        assert dry_res.code == 0
+        assert git_cache_read_file("$app/package.blood")? == app_manifest
+        assert git_cache_read_file("$app/package.lock")? == lock_before
+
+        // Real remove drops `mid` and both of its grants, preserving `other`'s grant.
+        let rm_mid = exec_pkg_from_with_opts(
+            app,
+            .Remove { req: PkgRemoveRequest { name: "mid" } },
+            false,
+            false,
+            .Compact,
+        )
+        assert rm_mid.code == 0
+        let after_mid = blood.drive_core.pkg_decode(git_cache_read_file("$app/package.blood")?)?
+        assert after_mid.deps.len() == 0
+        assert after_mid.test_deps.len() == 1
+        assert after_mid.grants.len() == 1
+        assert after_mid.grants[0].via == ["other", "keep_leaf"]
+        let lock_mid = blood.drive_core.parse_package_lock(
+            git_cache_read_file("$app/package.lock")?,
+        )?
+        assert lock_mid.deps.len() == 2
+
+        // Removing the `test_deps` entry drops its grant and collapses `grants` to empty.
+        let rm_other = exec_pkg_from_with_opts(
+            app,
+            .Remove { req: PkgRemoveRequest { name: "other", test_only: true } },
+            false,
+            false,
+            .Compact,
+        )
+        assert rm_other.code == 0
+        let after_other = blood.drive_core.pkg_decode(git_cache_read_file("$app/package.blood")?)?
+        assert after_other.test_deps.len() == 0
+        assert after_other.grants.len() == 0
+        let lock_other = blood.drive_core.parse_package_lock(
+            git_cache_read_file("$app/package.lock")?,
+        )?
+        assert lock_other.deps.len() == 0
+    }
+}
+
+test "blood pkg remove keeps shared workspace grants and prunes root manifests for last user" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-rm-ws-grants")?
+        defer { pf_cleanup(root) }
+        let old_cache = remove_grants_env("BLOOD_PKG_CACHE")
+        let old_local = remove_grants_env("BLOOD_PKG_ALLOW_LOCAL")
+        let old_git = remove_grants_env("BLOOD_GIT")
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", "$root/cache")
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
+        blood.drive_core.host_setenv("BLOOD_GIT", "")
+        defer {
+            blood.drive_core.host_setenv("BLOOD_PKG_CACHE", old_cache)
+            blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", old_local)
+            blood.drive_core.host_setenv("BLOOD_GIT", old_git)
+        }
+
+        let (mid_url, other_url) = remove_grants_setup_repos(root)?
+        let d_mid = remove_grants_git_dep("mid", mid_url, "[.Clock, .Fs]")
+        let d_other = remove_grants_git_dep("other", other_url, "[.Net]")
+
+        // Workspace with `mid` in `a.deps` and `b.test_deps`, plus a root `package.blood` grant
+        // and a `workspace.blood` grant rooted at `mid`.
+        let ws = "$root/ws"
+        std.sys.Fs.make_dir_all("$ws/a")?
+        std.sys.Fs.make_dir_all("$ws/b")?
+        let ws_manifest = """
+            Workspace {
+                members: ["a", "b"]
+                grants: [
+                    Grant { via: ["mid", "leaf"], caps: [.Clock] }
+                    Grant { via: ["other", "keep_leaf"], caps: [.Net] }
+                ]
+            }
+            """
+        let root_manifest = """
+            Package {
+                name: "ws_root"
+                grants: [
+                    Grant { via: ["mid", "leaf_fs"], caps: [.Fs] }
+                ]
+            }
+            """
+        pf_write("$ws/workspace.blood", ws_manifest)
+        pf_write("$ws/package.blood", root_manifest)
+        pf_write("$ws/a/package.blood", "Package { name: \"a\", deps: [$d_mid] }\n")
+        let b_manifest = "Package { name: \"b\", deps: [$d_other], test_deps: [$d_mid] }\n"
+        pf_write("$ws/b/package.blood", b_manifest)
+
+        let lock_res = exec_pkg_from_with_opts(ws, .Lock, false, false, .Compact)
+        assert lock_res.code == 0
+
+        // Removing `mid` from `a.deps` while `b.test_deps` still declares it keeps both grants.
+        let rm_a = exec_pkg_from_with_opts(
+            "$ws/a",
+            .Remove { req: PkgRemoveRequest { name: "mid" } },
+            false,
+            false,
+            .Compact,
+        )
+        assert rm_a.code == 0
+        assert git_cache_read_file("$ws/workspace.blood")? == ws_manifest
+        assert git_cache_read_file("$ws/package.blood")? == root_manifest
+
+        // Workspace dry-run for the last user succeeds and leaves every manifest untouched.
+        let b_before = git_cache_read_file("$ws/b/package.blood")?
+        let lock_before = git_cache_read_file("$ws/package.lock")?
+        let dry_b = exec_pkg_from_with_opts(
+            "$ws/b",
+            .Remove { req: PkgRemoveRequest { name: "mid", test_only: true, dry_run: true } },
+            false,
+            false,
+            .Compact,
+        )
+        assert dry_b.code == 0
+        assert git_cache_read_file("$ws/b/package.blood")? == b_before
+        assert git_cache_read_file("$ws/workspace.blood")? == ws_manifest
+        assert git_cache_read_file("$ws/package.blood")? == root_manifest
+        assert git_cache_read_file("$ws/package.lock")? == lock_before
+
+        // Removing `mid` from `b.test_deps` (last user) prunes both `workspace.blood` and root
+        // `package.blood` while keeping `other`'s grant intact.
+        let rm_b = exec_pkg_from_with_opts(
+            "$ws/b",
+            .Remove { req: PkgRemoveRequest { name: "mid", test_only: true } },
+            false,
+            false,
+            .Compact,
+        )
+        assert rm_b.code == 0
+        let ws_after = blood.drive_core.pkg_workspace_decode(
+            git_cache_read_file("$ws/workspace.blood")?,
+        )?
+        assert ws_after.grants.len() == 1
+        assert ws_after.grants[0].via == ["other", "keep_leaf"]
+        let root_after = blood.drive_core.pkg_decode(git_cache_read_file("$ws/package.blood")?)?
+        assert root_after.grants.len() == 0
+
+        let frozen_res = exec_pkg_from_with_opts(ws, .Lock, true, false, .Compact)
+        assert frozen_res.code == 0
+    }
+}
+
+priv fn remove_grants_target(path: str, orig: str, next: str) -> PkgCommitTarget {
+    PkgCommitTarget {
+        path: path.clone(),
+        orig: .Some(pkg_cli_bytes(orig)),
+        next: pkg_cli_bytes(next),
+    }
+}
+
+test "pkg_cli_commit_targets_with rejects invalid targets and rolls back prior writes on failure" {
+    provide { std.os.Libc, std.sys.SystemFs, PcliFaultCtrlLive, PcliFaultCommitStore } {
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-commit-targets")?
+        defer { pf_cleanup(root) }
+        let p0 = "$root/a.blood"
+        let p1 = "$root/b.blood"
+        let p2 = "$root/c.blood"
+        pf_write(p0, "orig0")
+        pf_write(p1, "orig1")
+        pf_write(p2, "orig2")
+
+        // Empty and duplicate target paths fail closed before writing.
+        PcliFaultCtrl.arm(PcliFaultState {})
+        let empty_err = try {
+            pkg_cli_commit_targets_with(
+                root,
+                [PkgCommitTarget { path: "", orig: .None, next: [] }],
+                [],
+                .None,
+            )?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert empty_err.contains("empty commit target")
+
+        let dup_err = try {
+            pkg_cli_commit_targets_with(
+                root,
+                [
+                    remove_grants_target(p0, "orig0", "x"),
+                    remove_grants_target(p0, "orig0", "y"),
+                ],
+                [],
+                .None,
+            )?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert dup_err.contains("duplicate commit target")
+        assert git_cache_read_file(p0)? == "orig0"
+
+        // External modification to target 1 between target 0 write and target 1 write rolls back
+        // target 0 and leaves the newer target 1 untouched.
+        PcliFaultCtrl.arm(PcliFaultState {})
+        PcliFaultCtrl.arm_ext(PcliExtEdit { on_call: 1, path: p1.clone(), body: .Some("ext1") })
+        let ext_err = try {
+            pkg_cli_commit_targets_with(
+                root,
+                [
+                    remove_grants_target(p0, "orig0", "new0"),
+                    remove_grants_target(p1, "orig1", "new1"),
+                ],
+                [],
+                .None,
+            )?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert ext_err.contains("changed")
+        assert git_cache_read_file(p0)? == "orig0"
+        assert git_cache_read_file(p1)? == "ext1"
+
+        // Post-rename failure on target 1 rolls back both target 1 and target 0 without touching 2.
+        pf_write(p1, "orig1")
+        PcliFaultCtrl.arm(PcliFaultState { fail_on_call: 2, mutate_before_fail: true })
+        let fail_err = try {
+            pkg_cli_commit_targets_with(
+                root,
+                [
+                    remove_grants_target(p0, "orig0", "new0"),
+                    remove_grants_target(p1, "orig1", "new1"),
+                    remove_grants_target(p2, "orig2", "new2"),
+                ],
+                [],
+                .None,
+            )?
+            ""
+        } catch {
+            PkgFault { why } => why
+        }
+        assert fail_err.contains("simulated post-rename")
+        assert git_cache_read_file(p0)? == "orig0"
+        assert git_cache_read_file(p1)? == "orig1"
+        assert git_cache_read_file(p2)? == "orig2"
+    }
+}
