@@ -2051,3 +2051,93 @@ test "Poll.Live records kernel timeout credit only on genuine zero-event waits" 
         }
     }
 }
+
+test "Darwin zero-timeout Poll.wait returns ready events, hangup, and timeout credit" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Poll.Live, PollTestPipeSys } {
+        let p = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut p) }
+        let out: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        assert out.is_empty()
+        assert !p.was_interrupted()
+        assert p.timed_out_ns is .Some(0)
+
+        // Immediate poll delivers readable, writable, and EVFILT_USER waker events together.
+        let ends = PollTestFdPair { read_fd: -1, write_fd: -1 }
+        assert PollTestPipeSys.pipe(mut ends)? == 0
+        let write_open = true
+        defer {
+            let _ = try PollTestPipeSys.pipe_close(ends.read_fd)
+            if write_open { let _ = try PollTestPipeSys.pipe_close(ends.write_fd) }
+        }
+        let r_tok = std.sys.Token { raw: 101 }
+        let w_tok = std.sys.Token { raw: 102 }
+        let wake_tok = std.sys.Token { raw: 103 }
+        std.sys.Poll.register(mut p, ends.read_fd, r_tok, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut p, ends.write_fd, w_tok, std.sys.Interest.of(.Writable))?
+        let waker = p.waker(wake_tok)?
+        defer waker.release()
+
+        let byte = PollTestByte { byte: 7 }
+        assert PollTestPipeSys.pipe_write(ends.write_fd, byte, 1)? == 1
+        waker.wake()
+
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 3
+        assert out.len() == 3
+        assert p.timed_out_ns is .None
+        let saw_r = false
+        let saw_w = false
+        let saw_wake = false
+        for ev in out {
+            if ev.token.raw == r_tok.raw && ev.readable { saw_r = true }
+            if ev.token.raw == w_tok.raw && ev.writable { saw_w = true }
+            if ev.token.raw == wake_tok.raw && ev.readable { saw_wake = true }
+        }
+        assert saw_r
+        assert saw_w
+        assert saw_wake
+
+        let sink = PollTestByte { byte: 0 }
+        assert PollTestPipeSys.pipe_read(ends.read_fd, mut sink, 1)? == 1
+        std.sys.Poll.deregister(mut p, ends.write_fd)?
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 0
+        assert p.timed_out_ns is .Some(0)
+
+        // Closing the peer still surfaces EV_EOF under KEVENT_FLAG_IMMEDIATE.
+        assert PollTestPipeSys.pipe_close(ends.write_fd)? == 0
+        write_open = false
+        assert std.sys.Poll.wait(mut p, mut out, .Some(0))? == 1
+        assert out[0].token.raw == r_tok.raw
+        assert out[0].hangup
+        assert p.timed_out_ns is .None
+    }
+}
+
+test "darwin_wait_args sets KEVENT_FLAG_IMMEDIATE only for zero timeout" {
+    assert DARWIN_KEVENT_FLAG_IMMEDIATE == 1
+
+    let zero = darwin_wait_args(.Some(0))
+    assert zero.flags == DARWIN_KEVENT_FLAG_IMMEDIATE
+    assert zero.timeout is .None
+
+    for ns in [1u64, 2_500_000_000, std.u64.MAX] {
+        let got = darwin_wait_args(.Some(ns))
+        assert got.flags == 0
+        if got.timeout is .Some(ts) {
+            if std.sys.poll_timespec(.Some(ns)) is .Some(want) {
+                assert ts.sec == want.sec
+                assert ts.nsec == want.nsec
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+
+    let unbounded = darwin_wait_args(.None)
+    assert unbounded.flags == 0
+    assert unbounded.timeout is .None
+}
