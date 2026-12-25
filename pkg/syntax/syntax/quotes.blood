@@ -30,6 +30,259 @@ priv fn syntax_scan_quote_run(mut lexer: Lexer, bytes: [u8], from: u64, n: u64, 
     Run { end: scan.end, tone: .StringLit }
 }
 
+@derive(Copy, Eq)
+priv enum BloodQuoteKind { Ordinary, Block }
+
+@derive(Copy, Eq)
+priv enum BloodInner { Plain, Quote, Triple, Raw }
+
+@derive(Copy)
+priv struct BloodInnerStep {
+    priv end: u64
+    priv inner: BloodInner
+    priv hashes: u64
+}
+
+/// Resumes a Blood `.QuoteDouble` state (either plain `b"..."`/`c"..."` or interpolated `"..."`).
+priv fn syntax_scan_blood_quote_double(mut lexer: Lexer, bytes: [u8], from: u64, n: u64) -> Run {
+    if (lexer.flags & SYNTAX_FLAG_BLOOD_PLAIN_QUOTE) != 0 {
+        return syntax_blood_plain_quote(mut lexer, bytes, from, n)
+    }
+    syntax_scan_blood_open(mut lexer, bytes, from, n, .Ordinary)
+}
+
+@inline
+priv fn syntax_blood_finish_closed(mut lexer: Lexer, end: u64) -> Run {
+    lexer.flags = 0
+    lexer.ws = WsPacked {}
+    lexer.state = .Normal
+    Run { end, tone: .StringLit }
+}
+
+/// Scans a non-interpolated, backslash-escaped Blood `b"..."` or `c"..."` literal starting at
+/// `from` (byte after the opening `"` or line start when resuming `.QuoteDouble`).
+priv fn syntax_blood_plain_quote(mut lexer: Lexer, bytes: [u8], from: u64, n: u64) -> Run {
+    let scan = syntax_scan_quote_from(bytes, from, n, '"', .Escaped)
+    if scan.closed {
+        return syntax_blood_finish_closed(mut lexer, scan.end)
+    }
+    lexer.flags = SYNTAX_FLAG_BLOOD_PLAIN_QUOTE
+    lexer.ws = WsPacked {}
+    lexer.state = .QuoteDouble
+    Run { end: scan.end, tone: .StringLit }
+}
+
+priv fn syntax_blood_scan_inner(
+    bytes: [u8],
+    from: u64,
+    n: u64,
+    inner: BloodInner,
+    raw_hashes: u64,
+) -> BloodInnerStep {
+    let scan = match inner {
+        .Quote => syntax_scan_quote_from(bytes, from, n, '"', .Escaped),
+        .Triple => syntax_scan_triple_from(bytes, from, n, '"', true),
+        .Raw => syntax_scan_raw_from(bytes, from, n, raw_hashes),
+        .Plain => return BloodInnerStep { end: from, inner: .Plain, hashes: 0 },
+    }
+    if scan.closed {
+        BloodInnerStep { end: scan.end, inner: .Plain, hashes: 0 }
+    } else {
+        BloodInnerStep { end: scan.end, inner, hashes: raw_hashes }
+    }
+}
+
+/// Starts or resumes a Blood ordinary `"..."` or block `"""..."""` string at nesting depth 1.
+priv fn syntax_scan_blood_open(
+    mut lexer: Lexer,
+    bytes: [u8],
+    from: u64,
+    n: u64,
+    kind: BloodQuoteKind,
+) -> Run {
+    let block_mask: u8 = if kind is .Block { 1 } else { 0 }
+    syntax_scan_blood_string(mut lexer, bytes, from, n, 1, block_mask, .Plain, 0, [0; 8])
+}
+
+/// Resumes a Blood string paused inside a `${...}` hole packed into `State.Template`.
+priv fn syntax_scan_blood_template(
+    mut lexer: Lexer,
+    bytes: [u8],
+    from: u64,
+    n: u64,
+    depth_in: u8,
+    block_mask: u8,
+    quote: u8,
+    braces_in: [u16; 8],
+) -> Run {
+    let inner = match quote {
+        1u8 => BloodInner.Quote,
+        2u8 => BloodInner.Triple,
+        3u8 => BloodInner.Raw,
+        _ => BloodInner.Plain,
+    }
+    let raw_hashes: u64 = if inner is .Raw {
+        lexer.ws.masks.to_u64() | (lexer.ws.packed.to_u64() << 32)
+    } else {
+        0
+    }
+    syntax_scan_blood_string(
+        mut lexer, bytes, from, n, depth_in, block_mask, inner, raw_hashes, braces_in,
+    )
+}
+
+/// Scans an interpolating Blood `"..."` or `"""..."""` string (matching
+/// `compiler/syntax/parse/string/scan.blood`: multiline quotes, `\` escapes, `$$`, nested `${...}`
+/// up to `SYNTAX_TEMPLATE_MAX_DEPTH`, and `r#<ident>` / `r#*"..."#*` / `b"..."` / `c"..."` / `'c'`
+/// inside holes). Normalizes depth-1 unholed pauses back to `.QuoteDouble` or `.TripleDouble`.
+priv fn syntax_scan_blood_string(
+    mut lexer: Lexer,
+    bytes: [u8],
+    from: u64,
+    n: u64,
+    depth_in: u8,
+    block_mask_in: u8,
+    inner_in: BloodInner,
+    raw_hashes_in: u64,
+    braces_in: [u16; 8],
+) -> Run {
+    let i = from
+    let depth: u8 = if depth_in == 0 {
+        1
+    } else if depth_in > SYNTAX_TEMPLATE_MAX_DEPTH {
+        SYNTAX_TEMPLATE_MAX_DEPTH
+    } else {
+        depth_in
+    }
+    let block_mask = if depth < SYNTAX_TEMPLATE_MAX_DEPTH {
+        block_mask_in & ((1u8 << depth) - 1u8)
+    } else {
+        block_mask_in
+    }
+    let inner = inner_in
+    let raw_hashes = raw_hashes_in
+    let braces = braces_in
+    while i < n {
+        if !(inner is .Plain) {
+            let step = syntax_blood_scan_inner(bytes, i, n, inner, raw_hashes)
+            i = step.end
+            inner = step.inner
+            raw_hashes = step.hashes
+            continue
+        }
+        let slot = (depth - 1).to_u64()
+        let brace = braces[slot]
+        if brace == 0 {
+            i = std.bytes.find_byte3(bytes, i, n, '"', '\\', '$')
+            if i >= n { break }
+            let c = bytes[i]
+            if c == '\\' {
+                i += 2
+                if i > n { i = n }
+            } else if c == '$' {
+                if i + 1 < n && bytes[i + 1] == '$' {
+                    i += 2
+                } else if i + 1 < n && bytes[i + 1] == '{' {
+                    braces[slot] = 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            } else if ((block_mask >> slot.to_u8()) & 1) != 0 {
+                if i + 2 < n && bytes[i + 1] == '"' && bytes[i + 2] == '"' {
+                    depth -= 1
+                    block_mask = block_mask & (0xFFu8 ^ (1u8 << depth))
+                    i += 3
+                    if depth == 0 { return syntax_blood_finish_closed(mut lexer, i) }
+                } else {
+                    i += 1
+                }
+            } else {
+                depth -= 1
+                block_mask = block_mask & (0xFFu8 ^ (1u8 << depth))
+                i += 1
+                if depth == 0 { return syntax_blood_finish_closed(mut lexer, i) }
+            }
+        } else {
+            let c = bytes[i]
+            let word_start = i == 0 || !syntax_ident_cont(.Blood, bytes[i - 1])
+            if c == 'r' && word_start {
+                if i + 2 < n && bytes[i + 1] == '#' && syntax_ident_start(.Blood, bytes[i + 2]) {
+                    i = syntax_scan_word(.Blood, bytes, i + 2, n)
+                } else {
+                    let q = syntax_raw_quote(bytes, i, n)
+                    if q > i {
+                        let hashes = q - i - 1
+                        let sub = syntax_scan_raw_from(bytes, q + 1, n, hashes)
+                        i = sub.end
+                        if !sub.closed {
+                            inner = .Raw
+                            raw_hashes = hashes
+                        }
+                    } else {
+                        i += 1
+                    }
+                }
+            } else if (c == 'b' || c == 'c') && word_start && i + 1 < n && bytes[i + 1] == '"' {
+                let sub = syntax_scan_quote_from(bytes, i + 2, n, '"', .Escaped)
+                i = sub.end
+                if !sub.closed { inner = .Quote }
+            } else if c == '"' {
+                let is_blk = i + 2 < n && bytes[i + 1] == '"' && bytes[i + 2] == '"'
+                if depth < SYNTAX_TEMPLATE_MAX_DEPTH {
+                    let next_slot = depth.to_u64()
+                    let bit: u8 = 1u8 << depth
+                    depth += 1
+                    braces[next_slot] = 0
+                    block_mask = if is_blk { block_mask | bit } else { block_mask & (0xFFu8 ^ bit) }
+                    i += if is_blk { 3 } else { 1 }
+                } else if is_blk {
+                    let sub = syntax_scan_triple_from(bytes, i + 3, n, '"', true)
+                    i = sub.end
+                    if !sub.closed { inner = .Triple }
+                } else {
+                    let sub = syntax_scan_quote_from(bytes, i + 1, n, '"', .Escaped)
+                    i = sub.end
+                    if !sub.closed { inner = .Quote }
+                }
+            } else if c == '\'' {
+                i = syntax_scan_quote_from(bytes, i + 1, n, '\'', .Escaped).end
+            } else if c == '{' {
+                if brace < SYNTAX_TEMPLATE_BRACE_OVERFLOW { braces[slot] = brace + 1 }
+                i += 1
+            } else if c == '}' {
+                if brace < SYNTAX_TEMPLATE_BRACE_OVERFLOW { braces[slot] = brace - 1 }
+                i += 1
+            } else {
+                i += 1
+            }
+        }
+    }
+    lexer.flags = 0
+    if depth == 1 && braces[0] == 0 && (inner is .Plain) {
+        lexer.ws = WsPacked {}
+        lexer.state = if (block_mask & 1) != 0 { .TripleDouble } else { .QuoteDouble }
+    } else {
+        lexer.ws = if inner is .Raw {
+            WsPacked {
+                masks: (raw_hashes & 0xFFFF_FFFFu64).to_u32(),
+                packed: (raw_hashes >> 32).to_u32(),
+            }
+        } else {
+            WsPacked {}
+        }
+        let qcode: u8 = match inner { .Plain => 0, .Quote => 1, .Triple => 2, .Raw => 3 }
+        lexer.state = State.Template {
+            depth,
+            in_block: false,
+            quote: qcode,
+            ws_prev: block_mask,
+            braces,
+        }
+    }
+    Run { end: n, tone: .StringLit }
+}
+
 priv fn syntax_is_space(byte: u8) -> bool {
     byte == 32u8 || byte == 9u8 || byte == 13u8 || byte == 10u8 || byte == 12u8
 }
