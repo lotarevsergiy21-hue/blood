@@ -271,11 +271,22 @@ priv fn check_no_recursion(scans: [MslScan], entry: u64) fails { Error } {
     }
 }
 
-priv fn emit_shader_msl(sh: Shader) -> str fails { Error } {
-    let p: view Prog = sh.prog
+priv struct MslPlan {
+    priv info: MslInfo
+    priv scans: Vec<MslScan>
+    priv uses: Vec<u8>
+    priv reach: Vec<bool>
+    priv entry: u64
+}
+
+/// Validates types, constants, reachable recursion, and subset limits for `p` against `schema`.
+/// Emitter-only sequencing checks stay in `emit_shader_msl`.
+priv fn check_shader_prog(p: Prog, schema: Schema) -> MslPlan fails { Error } {
     let nf: u64 = p.funcs.len()
     let nc: u64 = p.consts.len()
-    if !schema_layout_ok(sh.schema) || p.fields.len() != sh.schema.params.len() { fail serr("invalid Params layout", 0) }
+    if !schema_layout_ok(schema) || p.fields.len() != schema.params.len() {
+        fail serr("invalid Params layout", 0)
+    }
     if p.const_vals.len() != nc { fail serr("unevaluated module constants", 0) }
     if p.entry == NONE || p.entry.to_u64() >= nf || p.funcs[p.entry.to_u64()].body == NONE { fail serr("missing `shade` entry point", 0) }
     let entry: u64 = p.entry.to_u64()
@@ -368,13 +379,26 @@ priv fn emit_shader_msl(sh: Shader) -> str fails { Error } {
         }
     }
     check_no_recursion(scans.view_of(), entry)?
+    MslPlan { info, scans, uses, reach, entry }
+}
+
+priv fn emit_shader_msl(sh: Shader) -> str fails { Error } {
+    let p: view Prog = sh.prog
+    let nf: u64 = p.funcs.len()
+    let nc: u64 = p.consts.len()
+    let plan = check_shader_prog(p, sh.schema)?
+    let MslPlan { info, scans, uses, reach, entry } = move plan
     for fi in 0..nf {
-        if p.funcs[fi].body != NONE { check_seq_stmt(p, p.funcs[fi].body, uses.view_of(), mut info, 0)? }
+        let body = p.funcs[fi].body
+        if body != NONE { check_seq_stmt(p, body, uses.view_of(), mut info, 0)? }
     }
     let helpers: u32 = 0
     let const_used: Vec<bool> = Vec.filled(nc, false)
     for fi in 0..nf {
-        if reach[fi] { helpers = helpers | scans[fi].helpers; for ci in scans[fi].consts { const_used[ci] = true } }
+        if reach[fi] {
+            helpers = helpers | scans[fi].helpers
+            for ci in scans[fi].consts { const_used[ci] = true }
+        }
     }
     let em = MslEmit { uses, info }
     push_header(sh, p, helpers, const_used.view_of(), mut em)?
