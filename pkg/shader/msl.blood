@@ -930,7 +930,7 @@ priv fn eval_lane_const(p: Prog, id: u32, mut sc: MslScan, info: MslInfo, line: 
                 set_lc_state(mut sc, idx, 1)
                 stk.push(LcFrame { id: fr.id, depth: fr.depth, exit: true })
                 stk.push(LcFrame { id: e.a, depth: fr.depth + 1, exit: false })
-            } else if e.op == E_CTOR && ty_ok(e.ty) {
+            } else if e.op == E_CTOR && ty_ok(info.ty[idx]) {
                 set_lc_state(mut sc, idx, 1)
                 stk.push(LcFrame { id: fr.id, depth: fr.depth, exit: true })
                 let at: u64 = e.a.to_u64()
@@ -987,8 +987,9 @@ priv fn eval_lane_const(p: Prog, id: u32, mut sc: MslScan, info: MslInfo, line: 
                 }
                 r
             } else {
-                let ck: u8 = ty_k(e.ty)
-                let dn: u8 = ty_n(e.ty)
+                let cty: u8 = info.ty[idx]
+                let ck: u8 = ty_k(cty)
+                let dn: u8 = ty_n(cty)
                 let at: u64 = e.a.to_u64()
                 let r = lc_empty(ck, dn)
                 if e.n == 1 {
@@ -1205,7 +1206,9 @@ priv fn scan_expr(p: Prog, id: u32, mut sc: MslScan, mut info: MslInfo) -> u8 fa
         } else if e.op == E_BUILTIN {
             if e.b.to_u64() >= BUILTIN_NAMES.len() { fail serr("unknown builtin", ln) }
             if e.n != builtin_arity(e.b) { fail serr("${BUILTIN_NAMES[e.b.to_u64()]} takes ${builtin_arity(e.b)} argument(s), got ${e.n}", ln) }
-        } else if !ty_ok(e.ty) { fail serr("invalid constructor type", ln) }
+        } else if !ty_ok(e.ty) && !is_inferred_vec(e.ty) {
+            fail serr("invalid constructor type", ln)
+        }
         let at: u64 = e.a.to_u64()
         let nu: u64 = e.n.to_u64()
         if at + nu > p.args.len() { fail serr("invalid argument slice", ln) }
@@ -1223,26 +1226,52 @@ priv fn scan_expr(p: Prog, id: u32, mut sc: MslScan, mut info: MslInfo) -> u8 fa
             }
             rty = p.funcs[fi].ret
         } else if e.op == E_CTOR {
+            let inferred = ty_k(e.ty) == K_INFER
+            let dn_u8: u8 = ty_n(e.ty)
+            let dn: u64 = dn_u8.to_u64()
             let ck: u8 = ty_k(e.ty)
-            let dn: u64 = ty_n(e.ty).to_u64()
+            if inferred {
+                if nu == 0 {
+                    fail serr("vec${dn} constructor requires an element type or argument", ln)
+                }
+                for j in 0..nu {
+                    ck = step_ctor_kind(ck, ty_k(info.ty[p.args[at + j].to_u64()]))
+                }
+                ck = finish_ctor_kind(ck)
+                if ck == K_B { fail serr("vector of `bool` is not in the subset", ln) }
+            }
+            let cty: u8 = ty_of(ck, dn_u8)
+            let explicit_conv = !inferred && nu == 1
             let lanes: u64 = 0
             for j in 0..nu {
                 let aid: u64 = p.args[at + j].to_u64()
                 let ak: u8 = ty_k(info.ty[aid])
-                if nu > 1 && !is_abs(ak) && ak != ck {
-                    fail serr("type mismatch in ${ty_show(e.ty)} constructor: expected ${ty_show(ty_of(ck, 1))}, got ${ty_show(info.ty[aid])}", p.exprs[aid].line.to_u64())
+                let aln: u64 = p.exprs[aid].line.to_u64()
+                if nu > 1 {
+                    if !is_abs(ak) && ak != ck {
+                        let cn = ty_show(cty)
+                        let want = ty_show(ty_of(ck, 1))
+                        let got = ty_show(info.ty[aid])
+                        fail serr(
+                            "type mismatch in $cn constructor: expected $want, got $got",
+                            aln,
+                        )
+                    }
+                    if ak == K_AF && ck != K_F {
+                        fail serr("float literal cannot convert to integer or bool", aln)
+                    }
                 }
                 lanes += ty_n(info.ty[aid]).to_u64()
                 if info.val[aid] is .Some(av) && av.n == 1 && is_abs(av.k) {
-                    check_abs_val_ex(av, ck, nu == 1, p.exprs[aid].line.to_u64())?
-                } else if nu == 1 && needs_f2i(aid, ck, info) {
+                    check_abs_val_ex(av, ck, explicit_conv, aln)?
+                } else if explicit_conv && needs_f2i(aid, ck, info) {
                     sc.helpers = sc.helpers | (if ck == K_I { H_I32 } else { H_U32 })
                 }
             }
             if nu > 0 && lanes != dn && !(dn >= 2 && nu == 1 && lanes == 1) {
-                fail serr("${ty_show(e.ty)} constructor expects ${dn} lane(s), got ${lanes}", ln)
+                fail serr("${ty_show(cty)} constructor expects ${dn} lane(s), got ${lanes}", ln)
             }
-            rty = e.ty
+            rty = cty
         } else {
             let (ak, bt) = builtin_sig(e.b, t0, t1, t2, ln)?
             if !is_abs(ak) {
@@ -1420,9 +1449,9 @@ priv fn scan_stmt(p: Prog, id: u32, mut sc: MslScan, mut info: MslInfo) fails { 
     sc.depth -= 1
 }
 
-priv fn ctor_can_brace(p: Prog, e: Ex, info: MslInfo) -> bool {
-    let dn: u8 = ty_n(e.ty)
-    let dk: u8 = ty_k(e.ty)
+priv fn ctor_can_brace(p: Prog, e: Ex, cty: u8, info: MslInfo) -> bool {
+    let dn: u8 = ty_n(cty)
+    let dk: u8 = ty_k(cty)
     if dn < 2 || e.n != dn.to_u32() { return false }
     let at: u64 = e.a.to_u64()
     for j in 0..e.n.to_u64() {
@@ -1461,7 +1490,7 @@ priv fn check_seq_expr(p: Prog, id: u32, uses: [u8], mut info: MslInfo, depth: u
             if check_seq_expr(p, p.args[e.a.to_u64() + j], uses, mut info, depth + 1)? { cnt += 1 }
         }
         if cnt >= 2 {
-            if e.op == E_CTOR && ctor_can_brace(p, e, info) {
+            if e.op == E_CTOR && ctor_can_brace(p, e, info.ty[idx], info) {
                 info.seq_ctor[idx] = true
             } else {
                 fail serr("unsequenced loop-budget calls in multi-argument expression", ln)
@@ -1677,26 +1706,34 @@ priv fn emit_expr(p: Prog, id: u32, top: bool, want_k: u8, mut em: MslEmit) fail
         if is_swz { em.out.push(")") }
         em.out.push(")")
     } else if e.op == E_CTOR {
-        if e.n == 0 { em.out.push(zero_val(e.ty)); em.depth -= 1; return }
-        let ck: u8 = ty_k(e.ty)
+        let cty: u8 = em.info.ty[idx]
+        if e.n == 0 { em.out.push(zero_val(cty)); em.depth -= 1; return }
+        let ck: u8 = ty_k(cty)
+        let dn: u8 = ty_n(cty)
         let at: u64 = e.a.to_u64()
-        let f2i: str = if ck == K_I { "_s_i32(" } else { "_s_u32(" }
-        if ty_n(e.ty) == 1 && e.n == 1 && em.info.val[p.args[at].to_u64()] is .Some(v) && v.n == 1 && is_abs(v.k) {
+        let f2i = if ck == K_I { "_s_i32(" } else { "_s_u32(" }
+        let explicit_conv = ty_k(e.ty) != K_INFER && e.n == 1
+        let a0: u64 = p.args[at].to_u64()
+        if dn == 1 && e.n == 1 && em.info.val[a0] is .Some(v) && v.n == 1 && is_abs(v.k) {
             push_abs_val(mut em.out, v, ck, true, ln)?; em.depth -= 1; return
         }
-        if e.n == 1 && needs_f2i(p.args[at].to_u64(), ck, em.info) && ty_n(em.info.ty[p.args[at].to_u64()]) == ty_n(e.ty) {
-            em.out.push(f2i); emit_expr(p, p.args[at], true, K_F, mut em)?; em.out.push(")"); em.depth -= 1; return
+        if explicit_conv && needs_f2i(a0, ck, em.info) && ty_n(em.info.ty[a0]) == dn {
+            em.out.push(f2i)
+            emit_expr(p, p.args[at], true, K_F, mut em)?
+            em.out.push(")")
+            em.depth -= 1
+            return
         }
-        let brace: bool = em.info.seq_ctor[idx]
-        em.out.push("${msl_ty(e.ty)}")
+        let brace = em.info.seq_ctor[idx]
+        em.out.push(msl_ty(cty))
         em.out.push(if brace { "{" } else { "(" })
         for j in 0..e.n.to_u64() {
             if j > 0 { em.out.push(", ") }
             let aid: u32 = p.args[at + j]
             let aidx: u64 = aid.to_u64()
             if em.info.val[aidx] is .Some(v) && v.n == 1 && is_abs(v.k) {
-                push_abs_val(mut em.out, v, ck, e.n == 1, ln)?
-            } else if needs_f2i(aidx, ck, em.info) {
+                push_abs_val(mut em.out, v, ck, explicit_conv, ln)?
+            } else if explicit_conv && needs_f2i(aidx, ck, em.info) {
                 em.out.push(f2i); emit_expr(p, aid, true, K_F, mut em)?; em.out.push(")")
             } else {
                 emit_expr(p, aid, true, K_NONE, mut em)?
