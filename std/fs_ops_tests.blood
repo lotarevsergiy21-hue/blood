@@ -875,6 +875,97 @@ test "ensure_parent warm fast path avoids heap allocations and handles >255-byte
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn lstat_bytes_code_zero_alloc(path: [u8]) -> i32 needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    std.os.lstat_bytes_code(path, mut st)
+}
+
+test "ensure_parent and lstat_bytes_code avoid heap allocs on warm >23-byte paths and edges" {
+    provide { std.os.Libc } {
+        let root = std.os.temp_dir("/tmp", "b2_fs_ops_parent_win_zc")?
+        defer {
+            let _ = try std.os.remove_all(root)
+        }
+
+        let missing_dir = std.path.join(root, "fresh/sub_0123456789_0123456789")
+        let missing_leaf = std.path.join(missing_dir, "leaf.txt")
+        assert missing_dir.len() > 23
+        assert lstat_bytes_code_zero_alloc(missing_dir) == std.os.ENOENT
+        std.fs_ops.ensure_parent(missing_leaf)?
+        assert lstat_bytes_code_zero_alloc(missing_dir) == 0
+        ensure_parent_warm_zero_alloc(missing_leaf)?
+
+        let non_ascii_leaf = root.clone()
+        non_ascii_leaf.push("/caf")
+        non_ascii_leaf.push(std.text.from_scalar(0x00E9))
+        non_ascii_leaf.push("_")
+        non_ascii_leaf.push(std.text.from_scalar(0x65E5))
+        non_ascii_leaf.push(std.text.from_scalar(0x672C))
+        non_ascii_leaf.push("/leaf.txt")
+        std.fs_ops.ensure_parent(non_ascii_leaf)?
+        ensure_parent_warm_zero_alloc(non_ascii_leaf)?
+
+        let nul_bytes = std.bytes.Bytes.new()
+        nul_bytes.push_bytes(missing_dir)
+        nul_bytes.push_byte(0)
+        nul_bytes.push_byte('x')
+        assert lstat_bytes_code_zero_alloc(nul_bytes.view_of()) == std.os.EINVAL
+        assert lstat_bytes_code_zero_alloc("") == std.os.ENOENT
+
+        if std.os.target() is .Windows {
+            ensure_parent_warm_zero_alloc("C:\\top.txt")?
+            ensure_parent_warm_zero_alloc("C:\\")?
+            ensure_parent_warm_zero_alloc("\\\\server_0123456789\\share_0123456789\\top.txt")?
+
+            let fwd = root.clone()
+            fwd.push("/slash_0123456789_0123456789/leaf.txt")
+            std.fs_ops.ensure_parent(fwd)?
+            ensure_parent_warm_zero_alloc(fwd)?
+
+            let bwd = root.clone()
+            bwd.push("\\slash_0123456789_0123456789\\leaf.txt")
+            ensure_parent_warm_zero_alloc(bwd)?
+
+            let mixed = root.clone()
+            mixed.push("\\slash_0123456789_0123456789/leaf.txt")
+            ensure_parent_warm_zero_alloc(mixed)?
+
+            // 248..=260 ASCII units expand with verbatim prefix inside the 271-unit stack buffer.
+            let root_is_ascii = std.bytes.find_non_ascii(root, 0, root.len()) == root.len()
+            if root_is_ascii && root.len() + 18 <= 260 {
+                let long_dir = root.clone()
+                long_dir.push("\\seg_0123456789_ab")
+                while long_dir.len() + 18 <= 260 {
+                    long_dir.push("\\seg_0123456789_ab")
+                }
+                while long_dir.len() < 248 {
+                    long_dir.push("x")
+                }
+                assert long_dir.len() >= 248
+                assert long_dir.len() <= 260
+                let long_leaf = long_dir.clone()
+                long_leaf.push("\\leaf.txt")
+                std.fs_ops.ensure_parent(long_leaf)?
+                ensure_parent_warm_zero_alloc(long_leaf)?
+            }
+
+            // Invalid UTF-8 and WTF-8 lone surrogate (U+D800: ED A0 80) fail EINVAL without alloc.
+            let bad_utf8 = std.bytes.Bytes.new()
+            bad_utf8.push_bytes(missing_dir)
+            bad_utf8.push_byte(0xFF)
+            assert lstat_bytes_code_zero_alloc(bad_utf8.view_of()) == std.os.EINVAL
+
+            let wtf8 = std.bytes.Bytes.new()
+            wtf8.push_bytes(missing_dir)
+            wtf8.push_byte(0xED)
+            wtf8.push_byte(0xA0)
+            wtf8.push_byte(0x80)
+            assert lstat_bytes_code_zero_alloc(wtf8.view_of()) == std.os.EINVAL
+        }
+    }
+}
+
 test "walk_dir with trailing slash avoids cloning the directory prefix" {
     provide { std.os.Libc, std.sys.SystemFs } {
         let root: str = std.os.temp_dir("/tmp", "b2_fs_ops_walk_prefix_alloc")?

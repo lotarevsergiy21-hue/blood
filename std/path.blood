@@ -373,19 +373,34 @@ pub enum WinLongPrefix {
 /// so the two never disagree about what needs prefixing.
 @budget(max_heap_allocs: 0)
 pub fn win_long_prefix(path: str, utf16_len: u64, has_dot: bool) -> WinLongPrefix {
-    if utf16_len < 248u64 || has_dot {
-        return WinLongPrefix.None
+    if utf16_len < 248 || has_dot {
+        return .None
     }
-    match parse_win_prefix_fast(path).kind {
-        WinPrefixKind.DriveAbs => WinLongPrefix.Drive,
-        WinPrefixKind.Unc => WinLongPrefix.Unc,
-        WinPrefixKind.Relative
-        | WinPrefixKind.Rooted
-        | WinPrefixKind.DriveRel
-        | WinPrefixKind.VerbatimDrive
-        | WinPrefixKind.VerbatimUnc
-        | WinPrefixKind.Verbatim
-        | WinPrefixKind.Device => WinLongPrefix.None,
+    std.rt.win_long_prefix_for_kind(parse_win_prefix_fast(path).kind, utf16_len, has_dot)
+}
+
+/// Maps a pre-parsed Windows prefix kind, UTF-16 length, and dot-segment flag to its long-path
+/// prefix for [[win_long_prefix]] and the Win32 byte-slice wide-path encoder.
+@inline
+@budget(max_heap_allocs: 0)
+pub fn std.rt.win_long_prefix_for_kind(
+    kind: WinPrefixKind,
+    utf16_len: u64,
+    has_dot: bool,
+) -> WinLongPrefix {
+    if utf16_len < 248 || has_dot {
+        return .None
+    }
+    match kind {
+        .DriveAbs => .Drive,
+        .Unc => .Unc,
+        .Relative
+        | .Rooted
+        | .DriveRel
+        | .VerbatimDrive
+        | .VerbatimUnc
+        | .Verbatim
+        | .Device => .None,
     }
 }
 

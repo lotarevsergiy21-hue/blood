@@ -427,6 +427,32 @@ priv fn win_stat_wide_vec(wide: Vec<u16>, mut st: std.sys.CStat, follow_links: b
     if err_code != 0 { fail std.os.Errno { code: err_code } }
 }
 
+/// Validates and encodes raw UTF-8 `path` bytes into a stack `WinWideScratch` (or `heap`) and
+/// stats it into `st` without allocating an intermediate `str` on `AT_FDCWD` calls.
+priv fn win_stat_path_bytes_mode(
+    path: [u8],
+    mut st: std.sys.CStat,
+    follow_links: bool,
+) fails { std.os.Errno } {
+    let stk = std.sys.WinWideScratch { units: [0; 272] }
+    let heap: Vec<u16> = Vec.new()
+    let enc = win_encode_path_bytes_errno(path, mut stk, mut heap)?
+    let path_ptr = match enc.storage {
+        .Stack => win_wide_scratch_addr(stk),
+        .Heap => win_fs_u16_ptr(heap.view_of()),
+    }
+    let err_code = try {
+        win_stat_ptr(path_ptr, enc.len, mut st, follow_links)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if !win_wide_keep_alive_nul(enc, stk, heap.view_of()) {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+    if err_code != 0 { fail std.os.Errno { code: err_code } }
+}
+
 priv fn win_stat_path_mode(path: str, mut st: std.sys.CStat, follow_links: bool) fails { std.os.Errno } {
     let stk: std.sys.WinWideScratch = std.sys.WinWideScratch { units: [0u16; 272] }
     let heap: Vec<u16> = Vec.new()
@@ -452,11 +478,11 @@ priv fn win_stat_path_mode(path: str, mut st: std.sys.CStat, follow_links: bool)
 /// Handle-relative `fstatat` on Windows via `NtCreateFile(RootDirectory = pinned_dir_handle)`.
 pub fn std.rt.win_fstatat(raw_dir: i32, rel_bytes: [u8], mut st: std.sys.CStat, flags: i32) fails { std.os.Errno } {
     if rel_bytes.len == 0u64 { fail std.os.Errno { code: std.os.ENOENT } }
-    let rel: str = win_rel_bytes_to_str(rel_bytes)?
-    let follow: bool = (flags & std.os.AT_SYMLINK_NOFOLLOW) == 0
+    let follow = (flags & std.os.AT_SYMLINK_NOFOLLOW) == 0
     if raw_dir == std.os.AT_FDCWD {
-        return win_stat_path_mode(rel, mut st, follow)?
+        return win_stat_path_bytes_mode(rel_bytes, mut st, follow)?
     }
+    let rel: str = win_rel_bytes_to_str(rel_bytes)?
     if (std.os.target() is .Windows) && std.sys.win_nt_rel_wide(rel) is .Some(nt_rel) {
         let opts: u32 = NT_OPT_OPEN_FOR_BACKUP_INTENT | NT_OPT_SYNCHRONOUS_IO_NONALERT
         if !follow {

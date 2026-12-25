@@ -422,6 +422,22 @@ priv fn win_encode_path_errno(
     }
 }
 
+/// Validates and encodes raw UTF-8 `path` bytes into caller-owned `stk` (zero heap allocs when
+/// `<= 271` final UTF-16 units) or `heap`, mapping `Empty` to `ENOENT` and NUL/UTF-8 to `EINVAL`.
+priv fn win_encode_path_bytes_errno(
+    path: [u8],
+    mut stk: std.sys.WinWideScratch,
+    mut heap: Vec<u16>,
+) -> std.sys.WinWideEncoded fails { std.os.Errno } {
+    try {
+        std.rt.win_encode_wide_path_bytes_into(path, mut stk, mut heap)?
+    } catch {
+        std.sys.WinPathError.Empty => fail std.os.Errno { code: std.os.ENOENT },
+        std.sys.WinPathError.EmbeddedNul => fail std.os.Errno { code: std.os.EINVAL },
+        std.Malformed => fail std.os.Errno { code: std.os.EINVAL },
+    }
+}
+
 /// Both path and descriptor stats use FileIdInfo on the same pinned handle as the metadata.
 pub fn std.sys.win_fstat(raw: i32, mut st: std.sys.CStat) needs { std.os.Libc } fails { std.os.Errno } {
     if std.os.target() is .Windows {
