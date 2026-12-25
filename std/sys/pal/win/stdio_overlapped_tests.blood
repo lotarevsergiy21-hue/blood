@@ -1,0 +1,335 @@
+/// Regression tests for synchronous stdio reads and writes over overlapped Windows handles.
+namespace std
+
+@derive(Copy)
+priv struct TestPipePair {
+    priv server: u64
+    priv client: u64
+}
+
+@derive(Copy)
+priv struct DuplexWorker {
+    priv server: u64
+    priv client: u64
+    priv reader_event: u64
+}
+
+@derive(Copy)
+priv struct DiskWriter {
+    priv fd: i32
+    priv tag: u8
+}
+
+priv fn TestPipePair.open(client_flags: u32) -> TestPipePair fails { std.os.Errno } {
+    let name = winp_pipe_name_u16()?
+    let name_ptr = winp_slice_u16_ptr(name.view_of())
+    let mode = WINP_PIPE_ACCESS_INBOUND | WINP_PIPE_ACCESS_OUTBOUND
+        | WINP_FILE_FLAG_FIRST_PIPE_INSTANCE
+    let server = winp_create_named_pipe(name_ptr, mode)
+    if server == 0 || server == WINP_INVALID_HANDLE {
+        let _ = name.len()
+        fail std.os.Errno { code: std.sys.win32_error_to_errno(winp_get_last_error()) }
+    }
+    let access = WINP_GENERIC_READ | WINP_GENERIC_WRITE
+    let client = winp_create_file(name_ptr, access, 0, 0, WINP_OPEN_EXISTING, client_flags)
+    let _ = name.len()
+    if client == 0 || client == WINP_INVALID_HANDLE {
+        let err = winp_get_last_error()
+        winp_close_handle(server)
+        fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
+    }
+    TestPipePair { server, client }
+}
+
+priv fn TestPipePair.open_file(path: str, flags: u32) -> u64 fails { std.os.Errno } {
+    let wide = std.sys.utf8_to_utf16_nul(path)
+    let h = winp_create_file(
+        winp_slice_u16_ptr(wide.view_of()),
+        WINP_GENERIC_READ | WINP_GENERIC_WRITE,
+        std.sys.WIN_SHARE_ALL,
+        0,
+        WINP_OPEN_EXISTING,
+        flags,
+    )
+    let _ = wide.len()
+    if h == 0 || h == WINP_INVALID_HANDLE {
+        fail std.os.Errno { code: std.sys.win32_error_to_errno(winp_get_last_error()) }
+    }
+    h
+}
+
+priv fn TestPipePair.wrap_fd(kind: std.os.WinFdKind, handle: u64, flags: u32) -> i32 fails {
+    std.os.Errno,
+} {
+    match try win_fd_alloc_flags(kind, handle, flags) {
+        .Ok(fd) => fd,
+        .Err(err) => {
+            if (flags & WIN_FD_FLAG_TEST_NOCLOSE) == 0 {
+                winp_close_handle(handle)
+            }
+            fail err
+        },
+    }
+}
+
+priv fn TestPipePair.assert_iocp_empty(iocp: u64) {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    let entries: [u64; 4] = [0; 4]
+    let removed: u32 = 99
+    let ok = provide { std.rt.WinKernelSys } {
+        std.rt.WinKernelSys.get_queued_completions_ex(
+            iocp,
+            std.rt.win_opt_ptr(win_fs_u64_ptr(entries)),
+            1,
+            mut removed,
+            0,
+            0,
+        )
+    }
+    let gle = winp_get_last_error()
+    assert ok == 0
+    assert removed == 0
+    assert gle == WINP_WAIT_TIMEOUT
+}
+
+priv fn TestPipePair.wait_event_reset(ev: u64) -> bool {
+    if !(std.os.target() is .Windows) {
+        return false
+    }
+    let pace = provide { std.rt.WinKernelSys } {
+        std.rt.WinKernelSys.create_event_w(.None, 1, 0, .None)
+    }
+    if pace == 0 {
+        return false
+    }
+    defer winp_close_handle(pace)
+    for _ in 0..2000 {
+        let st = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.wait_for_single_object(ev, 0)
+        }
+        if st == WINP_WAIT_TIMEOUT {
+            return true
+        }
+        let _ = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.wait_for_single_object(pace, 1)
+        }
+    }
+    false
+}
+
+test "Windows stdio paths handle overlapped null devices and disk files" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.Threads.Live } {
+        let stdio_rw = std.os.WIN_FD_FLAG_RDWR | std.os.WIN_FD_FLAG_STDIO
+        let nul = TestPipePair.open_file("\\\\.\\NUL", WINP_FILE_FLAG_OVERLAPPED)?
+        let nul_fd = TestPipePair.wrap_fd(.File, nul, stdio_rw)?
+        defer { let _ = (try win_fd_close(nul_fd)).ok() }
+
+        let into = std.bytes.Bytes.new()
+        assert win_read_stdin_file(nul, mut into, 16)? == 0
+        let at: u64 = 0
+        win_write_file_all(nul, b"ok", mut at)?
+        assert at == 2
+        let buf: [u8; 4] = [0; 4]
+        assert std.rt.win_read(nul_fd, mut buf)? == 0
+        std.rt.win_write_all(nul_fd, b"ok")?
+
+        let dir = std.os.temp_dir("/tmp", "b2_win_ov_stdio")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        let path = std.path.join(dir, "seq.bin")
+        std.sys.Fs.write(path, b"")?
+
+        // Sequential non-append writes through both win_write_all and win_write_file_all.
+        let wh = TestPipePair.open_file(path, WINP_FILE_FLAG_OVERLAPPED)?
+        let wfd = TestPipePair.wrap_fd(.File, wh, stdio_rw)?
+        {
+            defer { let _ = (try win_fd_close(wfd)).ok() }
+            std.rt.win_write_all(wfd, b"ab")?
+            let wat: u64 = 0
+            win_write_file_all(wh, b"cd", mut wat)?
+            assert wat == 2
+        }
+        assert std.sys.Fs.read_text(path)? == "abcd"
+
+        // Sequential reads advance cursor without looping.
+        let fh = TestPipePair.open_file(path, WINP_FILE_FLAG_OVERLAPPED)?
+        let fd = TestPipePair.wrap_fd(.File, fh, stdio_rw)?
+        {
+            defer { let _ = (try win_fd_close(fd)).ok() }
+            let two: [u8; 2] = [0; 2]
+            assert std.rt.win_read(fd, mut two)? == 2
+            assert two == [97, 98]
+            assert std.rt.win_read(fd, mut two)? == 2
+            assert two == [99, 100]
+            assert std.rt.win_read(fd, mut two)? == 0
+        }
+
+        // Overlapped and synchronous stdio append writes both reach EOF.
+        let app_flags = std.os.WIN_FD_FLAG_WRONLY | std.os.WIN_FD_FLAG_APPEND
+            | std.os.WIN_FD_FLAG_STDIO
+        let ah = TestPipePair.open_file(path, WINP_FILE_FLAG_OVERLAPPED)?
+        let afd = TestPipePair.wrap_fd(.File, ah, app_flags)?
+        {
+            defer { let _ = (try win_fd_close(afd)).ok() }
+            std.rt.win_write_all(afd, b"ef")?
+        }
+        let sh = TestPipePair.open_file(path, WINP_FILE_ATTRIBUTE_NORMAL)?
+        let sfd = TestPipePair.wrap_fd(.File, sh, app_flags)?
+        {
+            defer { let _ = (try win_fd_close(sfd)).ok() }
+            std.rt.win_write_all(sfd, b"gh")?
+        }
+        assert std.sys.Fs.read_text(path)? == "abcdefgh"
+
+        // Concurrent non-append writes on one overlapped disk handle serialize cursor updates.
+        let conc = std.path.join(dir, "conc.bin")
+        std.sys.Fs.write(conc, b"")?
+        let ch = TestPipePair.open_file(conc, WINP_FILE_FLAG_OVERLAPPED)?
+        let cfd = TestPipePair.wrap_fd(.File, ch, stdio_rw)?
+        {
+            defer { let _ = (try win_fd_close(cfd)).ok() }
+            let spawn_fn = DiskWriter { fd: cfd, tag: 65 }
+            let t1 = match std.sys.Thread.spawn(spawn_fn, { move w =>
+                let rec: [u8; 4] = [w.tag; 4]
+                for _ in 0..16 {
+                    if (try std.rt.win_write_all(w.fd, rec)).is_err() { return false }
+                }
+                true
+            }) {
+                .Ok(t) => t,
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg: _, error } = move err
+                    fail error
+                },
+            }
+            let rec_b: [u8; 4] = [66; 4]
+            let main_ok = true
+            for _ in 0..16 {
+                if (try std.rt.win_write_all(cfd, rec_b)).is_err() { main_ok = false }
+            }
+            assert std.sys.Thread.join(move t1)
+            assert main_ok
+        }
+        let raw = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(conc, mut raw)?
+        let data = raw.view_of()
+        assert data.len() == 128
+        let a_count: u64 = 0
+        let b_count: u64 = 0
+        for i in 0..32 {
+            let base = i * 4
+            let b0 = data[base]
+            assert data[base + 1] == b0
+            assert data[base + 2] == b0
+            assert data[base + 3] == b0
+            if b0 == 65 { a_count += 1 } else if b0 == 66 { b_count += 1 }
+        }
+        assert a_count == 16
+        assert b_count == 16
+    }
+}
+
+test "Windows stdio paths handle overlapped duplex pipes and IOCP isolation" {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    provide { std.sys.Threads.Live } {
+        let ovp = TestPipePair.open(WINP_FILE_FLAG_OVERLAPPED)?
+        let srv_open = true
+        defer {
+            winp_close_handle(ovp.client)
+            if srv_open { winp_close_handle(ovp.server) }
+        }
+        let iocp = winp_create_iocp(ovp.client, 0, 77)
+        assert iocp != 0
+        defer winp_close_handle(iocp)
+
+        let fd_flags = std.os.WIN_FD_FLAG_RDWR | std.os.WIN_FD_FLAG_STDIO | WIN_FD_FLAG_TEST_NOCLOSE
+        let ov_fd = TestPipePair.wrap_fd(.Pipe, ovp.client, fd_flags)?
+        defer { let _ = (try win_fd_close(ov_fd)).ok() }
+
+        // Warm up the main thread's FLS event and leave it signaled before the pending read.
+        let warm_w: u64 = 0
+        win_write_file_all(ovp.server, b"A", mut warm_w)?
+        let buf: [u8; 4] = [0; 4]
+        assert std.rt.win_read(ov_fd, mut buf)? == 1
+        assert buf[0] == 65
+        let reader_event = std.rt.win_fls_io_event()
+        assert reader_event != 0
+
+        let arg = DuplexWorker { server: ovp.server, client: ovp.client, reader_event }
+        let thread = match std.sys.Thread.spawn(arg, { move w =>
+            let _ = TestPipePair.wait_event_reset(w.reader_event)
+            let cw: u64 = 0
+            let c_ok = (try win_write_file_all(w.client, b"W", mut cw)).is_ok() && cw == 1
+            let still_pending = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.wait_for_single_object(w.reader_event, 0)
+            } == WINP_WAIT_TIMEOUT
+            let sw: u64 = 0
+            let s_ok = (try win_write_file_all(w.server, b"Z", mut sw)).is_ok() && sw == 1
+            c_ok && still_pending && s_ok
+        }) {
+            .Ok(t) => t,
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: _, error } = move err
+                fail error
+            },
+        }
+        let read_res = try std.rt.win_read(ov_fd, mut buf)
+        if read_res is .Ok(0) {
+            let _ = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.cancel_io_ex(ovp.client, .None)
+            }
+        }
+        let worker_ok = std.sys.Thread.join(move thread)
+        let got = read_res?
+        assert worker_ok
+        assert got == 1
+        assert buf[0] == 90
+        TestPipePair.assert_iocp_empty(iocp)
+
+        let srv_in = std.bytes.Bytes.new()
+        assert win_read_stdin_file(ovp.server, mut srv_in, 4)? == 1
+        assert srv_in.view_of() == b"W"
+
+        std.rt.win_write_all(ov_fd, b"Q")?
+        srv_in.clear()
+        assert win_read_stdin_file(ovp.server, mut srv_in, 4)? == 1
+        assert srv_in.view_of() == b"Q"
+
+        let rw: u64 = 0
+        win_write_file_all(ovp.server, b"R", mut rw)?
+        let cli_in = std.bytes.Bytes.new()
+        assert win_read_stdin_file(ovp.client, mut cli_in, 4)? == 1
+        assert cli_in.view_of() == b"R"
+
+        winp_close_handle(ovp.server)
+        srv_open = false
+        assert win_read_stdin_file(ovp.client, mut cli_in, 4)? == 0
+        let broken = match try std.rt.win_write_all(ov_fd, b"X") {
+            .Ok => 0,
+            .Err(err) => err.code,
+        }
+        assert broken == std.os.EPIPE
+        TestPipePair.assert_iocp_empty(iocp)
+
+        let syncp = TestPipePair.open(WINP_FILE_ATTRIBUTE_NORMAL)?
+        let sync_srv_open = true
+        defer {
+            winp_close_handle(syncp.client)
+            if sync_srv_open { winp_close_handle(syncp.server) }
+        }
+        let sw2: u64 = 0
+        win_write_file_all(syncp.server, b"S", mut sw2)?
+        let sync_in = std.bytes.Bytes.new()
+        assert win_read_stdin_file(syncp.client, mut sync_in, 4)? == 1
+        assert sync_in.view_of() == b"S"
+        winp_close_handle(syncp.server)
+        sync_srv_open = false
+        assert win_read_stdin_file(syncp.client, mut sync_in, 4)? == 0
+    }
+}
