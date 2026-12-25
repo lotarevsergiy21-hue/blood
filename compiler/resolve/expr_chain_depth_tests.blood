@@ -1,0 +1,364 @@
+/// Regression tests for flat `else if`, left-nested binary operator, and dot-call chains past
+/// `MAX_RESOLVE_DEPTH` (bounded iteratively at `MAX_WIRE_RESOLVE_DEPTH`).
+namespace blood.resolve
+
+/// Whether a generated `if` / `else if` fixture ends with `else { 0 }`, `else { !a }`, or none.
+@derive(Copy)
+priv enum ElseTail { WithZero, WithCompound, NoElse }
+
+/// Monotonic boundary-sweep state for `Accepted*` followed by `DepthReject*`.
+@derive(Copy)
+priv enum BoundaryState { Start, SawOk, SawOkThenBad }
+
+/// Advance a boundary-sweep state, asserting no `.Other` outcome and no `.Accepted` after reject.
+priv fn chain_step_boundary(state: BoundaryState, got: ChainOutcome) -> BoundaryState {
+    match got {
+        .Accepted => {
+            assert !(state is .SawOkThenBad)
+            .SawOk
+        }
+        .DepthReject => {
+            assert !(state is .Start)
+            .SawOkThenBad
+        }
+        .Other => {
+            assert false
+            state
+        }
+    }
+}
+
+/// Build `if a == 0 { 0 } else if a == 1 { 1 } ...` with `branches` conditions.
+priv fn chain_if_src(branches: u64, tail: ElseTail) -> str {
+    let out = "namespace t\nfn f(a: u64) -> u64 {\n"
+    for i in 0..branches {
+        if i == 0 { out.push("    if a == 0 { 0 }\n") }
+        else { out.push("    else if a == ${i} { ${i} }\n") }
+    }
+    match tail {
+        .WithZero => out.push("    else { 0 }\n")
+        .WithCompound => out.push("    else { a + 1 }\n")
+        .NoElse => ()
+    }
+    out.push("}")
+    out
+}
+
+/// Build an `if` / `else if` ladder using leaf condition `a`.
+priv fn chain_if_leaf_src(branches: u64, tail: ElseTail) -> str {
+    let out = "namespace t\nfn f(a: bool) -> bool {\n"
+    for i in 0..branches {
+        if i == 0 { out.push("    if a { a }\n") }
+        else { out.push("    else if a { a }\n") }
+    }
+    match tail {
+        .WithZero => out.push("    else { a }\n")
+        .WithCompound => out.push("    else { !a }\n")
+        .NoElse => ()
+    }
+    out.push("}")
+    out
+}
+
+/// Build a left-nested binary chain `seed op rhs op rhs ...` with `ops` operators.
+priv fn chain_bin_src(param_ty: str, seed: str, op: str, rhs: str, ops: u64) -> str {
+    let out = "namespace t\nfn f(a: ${param_ty}) -> ${param_ty} {\n    ${seed}"
+    for _ in 0..ops {
+        out.push(" ${op} ${rhs}")
+    }
+    out.push("\n}")
+    out
+}
+
+/// Build a left-nested dot-call chain `root.add(0).add(1)...` with `calls` `.add(..)` calls.
+priv fn chain_dot_src(root: str, calls: u64) -> str {
+    let out = "namespace t\nfn f(b: u64) -> u64 {\n    ${root}"
+    for i in 0..calls {
+        out.push(".add(${i})")
+    }
+    out.push("\n}")
+    out
+}
+
+/// Build a 0-arg left-nested dot-call chain `root.m().m()...` with `calls` `.m()` calls.
+priv fn chain_dot0_src(root: str, calls: u64) -> str {
+    let out = "namespace t\nfn f(b: u64) -> u64 {\n    ${root}"
+    for _ in 0..calls {
+        out.push(".m()")
+    }
+    out.push("\n}")
+    out
+}
+
+/// Count `ExprNode.If` nodes in `d`.
+priv fn chain_if_count(d: blood.Def) -> u64 {
+    let n = 0
+    for node in d.exprs { if node is .If { n += 1 } }
+    n
+}
+
+/// Count `ExprNode.Binary` nodes in `d`.
+priv fn chain_bin_count(d: blood.Def) -> u64 {
+    let n = 0
+    for node in d.exprs { if node is .Binary { n += 1 } }
+    n
+}
+
+/// Count `ExprNode.Binary` nodes with `BinOp.And` or `BinOp.Or` depending on `want`.
+@derive(Copy)
+priv enum LogicOp { And, Or }
+
+/// Count `ExprNode.Binary` nodes matching `want` in `d`.
+priv fn chain_logic_count(d: blood.Def, want: LogicOp) -> u64 {
+    let n = 0
+    for node in d.exprs {
+        if node is .Binary { op, .. } {
+            let hit = match want {
+                .And => op is .And
+                .Or => op is .Or
+            }
+            if hit { n += 1 }
+        }
+    }
+    n
+}
+
+/// Count `ExprNode.Call` nodes in `d`.
+priv fn chain_call_count(d: blood.Def) -> u64 {
+    let n = 0
+    for node in d.exprs { if node is .Call { n += 1 } }
+    n
+}
+
+test "flat else-if, binary, and dot-call chains past MAX_RESOLVE_DEPTH resolve and seal" {
+    let if_200 = control_fixture(chain_if_src(200, .WithZero), [])?
+    assert chain_if_count(if_200) == 200
+    let if_400 = control_fixture(chain_if_src(400, .WithZero), [])?
+    assert chain_if_count(if_400) == 400
+    let if_no_else = control_fixture(chain_if_src(220, .NoElse), [])?
+    assert chain_if_count(if_no_else) == 220
+
+    let or_200 = control_fixture(chain_bin_src("bool", "a", "||", "a", 200), [])?
+    assert chain_bin_count(or_200) == 200
+    let or_400 = control_fixture(chain_bin_src("bool", "a", "||", "a", 400), [])?
+    assert chain_bin_count(or_400) == 400
+
+    let add_200 = control_fixture(chain_bin_src("u64", "a", "+", "1", 200), [])?
+    assert chain_bin_count(add_200) == 200
+    let add_400 = control_fixture(chain_bin_src("u64", "a", "+", "1", 400), [])?
+    assert chain_bin_count(add_400) == 400
+
+    let dot_200 = control_fixture(chain_dot_src("b", 200), [])?
+    assert chain_call_count(dot_200) == 200
+    let dot_400 = control_fixture(chain_dot_src("b", 400), [])?
+    assert chain_call_count(dot_400) == 400
+
+    let owner_dot = control_fixture(chain_dot_src("Builder.new()", 200), ["t.Builder.new"])?
+    assert chain_call_count(owner_dot) == 201
+
+    // Generic dot-call chains preserve `c.open`, `c.d.refs`, and `c.d.types` wire preorder.
+    let gen_src = "namespace t\nfn f(b: u64) -> u64 {\n    b"
+    for i in 0..200 {
+        let ty = if i % 2 == 0 { "u64" } else { "u32" }
+        gen_src.push(".add<${ty}>(${i})")
+    }
+    gen_src.push("\n}")
+    let gen_fix = expr_fixture(gen_src, [])?
+    assert chain_call_count(gen_fix.c.d) == 200
+    assert gen_fix.c.open.len() == 200
+}
+
+test "flat chains transition monotonically from Accepted to DepthReject at MAX_WIRE_RESOLVE_DEPTH" {
+    let if_zero = BoundaryState.Start
+    let if_comp = BoundaryState.Start
+    let if_none = BoundaryState.Start
+    let bin_st = BoundaryState.Start
+    let dot1_st = BoundaryState.Start
+    let dot0_st = BoundaryState.Start
+    let dot_owner_st = BoundaryState.Start
+    let dot_comp_st = BoundaryState.Start
+    for n in 505..MAX_WIRE_RESOLVE_DEPTH + 3 {
+        let r0 = lpc_direct_outcome(chain_if_leaf_src(n, .WithZero), [], 0)?
+        if_zero = chain_step_boundary(if_zero, r0)
+        let rc = lpc_direct_outcome(chain_if_leaf_src(n, .WithCompound), [], 0)?
+        if_comp = chain_step_boundary(if_comp, rc)
+        let rn = lpc_direct_outcome(chain_if_leaf_src(n, .NoElse), [], 0)?
+        if_none = chain_step_boundary(if_none, rn)
+        let rb = lpc_direct_outcome(chain_bin_src("u64", "a", "+", "1", n), [], 0)?
+        bin_st = chain_step_boundary(bin_st, rb)
+        let rd1 = lpc_direct_outcome(chain_dot_src("b", n), [], 0)?
+        dot1_st = chain_step_boundary(dot1_st, rd1)
+        let rd0 = lpc_direct_outcome(chain_dot0_src("b", n), [], 0)?
+        dot0_st = chain_step_boundary(dot0_st, rd0)
+        let rdo = lpc_direct_outcome(chain_dot0_src("Builder.new()", n), ["t.Builder.new"], 0)?
+        dot_owner_st = chain_step_boundary(dot_owner_st, rdo)
+        let rdc = lpc_direct_outcome(chain_dot0_src("(b + 1)", n), [], 0)?
+        dot_comp_st = chain_step_boundary(dot_comp_st, rdc)
+    }
+    assert if_zero is .SawOkThenBad
+    assert if_comp is .SawOkThenBad
+    assert if_none is .SawOkThenBad
+    assert bin_st is .SawOkThenBad
+    assert dot1_st is .SawOkThenBad
+    assert dot0_st is .SawOkThenBad
+    assert dot_owner_st is .SawOkThenBad
+    assert dot_comp_st is .SawOkThenBad
+
+    // Non-zero starting `wire_extra` shifts all three boundaries consistently.
+    let w_if = BoundaryState.Start
+    let w_bin = BoundaryState.Start
+    let w_dot = BoundaryState.Start
+    for n in 5..15 {
+        let ri = lpc_direct_outcome(chain_if_leaf_src(n, .WithZero), [], 500)?
+        w_if = chain_step_boundary(w_if, ri)
+        let rb = lpc_direct_outcome(chain_bin_src("u64", "a", "+", "1", n), [], 500)?
+        w_bin = chain_step_boundary(w_bin, rb)
+        let rd = lpc_direct_outcome(chain_dot0_src("b", n), [], 500)?
+        w_dot = chain_step_boundary(w_dot, rd)
+    }
+    assert w_if is .SawOkThenBad
+    assert w_bin is .SawOkThenBad
+    assert w_dot is .SawOkThenBad
+}
+
+test "flat chains preserve is-pattern scopes, explicit block nesting, and cycle bounds" {
+    let ladder = "namespace t\nfn f(x: Option<u64>, y: Option<u64>) -> u64 {\n"
+    ladder.push("    if x is Option.Some { value: v } { v }\n")
+    for i in 1..200 {
+        ladder.push("    else if false { ${i} }\n")
+    }
+    ladder.push("    else if y is Option.Some { value: w } { w }\n")
+    ladder.push("    else { 0 }\n}")
+    let ladder_def = control_fixture(ladder, ["std.Option"])?
+    assert chain_if_count(ladder_def) == 201
+    assert control_local(ladder_def, "v2") == 1
+    assert control_local(ladder_def, "v3") == 1
+
+    // Pattern binder `v` must not leak into a later `else if` or `else` branch.
+    let leak_src = "namespace t\nfn f(x: Option<u64>) -> u64 {\n"
+    leak_src.push("    if x is Option.Some { value: v } { v }\n")
+    leak_src.push("    else if false { 0 }\n    else { v }\n}")
+    let leaked = try { let _ = control_fixture(leak_src, ["std.Option"])?; false } catch {
+        blood.Rejected => true
+        blood.Unsupported => false
+    }
+    assert leaked
+
+    let and_src = "namespace t\nfn f(x: Option<u64>) -> bool {\n    x is Option.Some { value: v }"
+    for _ in 0..200 { and_src.push(" && v > 0") }
+    and_src.push("\n}")
+    let and_def = control_fixture(and_src, ["std.Option"])?
+    assert chain_logic_count(and_def, .And) == 200
+    assert control_local(and_def, "v1") == 200
+
+    let or_src = "namespace t\nfn f(x: Option<u64>) -> bool {\n    !(x is Option.Some { value: v })"
+    for _ in 0..200 { or_src.push(" || v > 0") }
+    or_src.push("\n}")
+    let or_def = control_fixture(or_src, ["std.Option"])?
+    assert chain_logic_count(or_def, .Or) == 200
+    assert control_local(or_def, "v1") == 200
+
+    // Nested `&&` inside `||`: positive `a` is reserved (level 2), negated `b` binds (level 3).
+    let mixed_src = "namespace t\nfn f(x: Option<u64>, y: Option<u64>) -> bool {\n"
+    mixed_src.push("    (x is Option.Some { value: a } && a > 0)\n")
+    mixed_src.push("        || !(y is Option.Some { value: b })\n")
+    mixed_src.push("        || b > 0\n}")
+    let mixed_def = control_fixture(mixed_src, ["std.Option"])?
+    assert control_local(mixed_def, "v2") == 1
+    assert control_local(mixed_def, "v3") == 1
+
+    // Explicitly braced `else { if ... }` still consumes resolver depth past MAX_RESOLVE_DEPTH.
+    let f_braced = fixture("namespace t\nfn f(a: bool) -> u64 { if a { 0 } else { 1 } }", [])?
+    let zero_span = blood.TextSpan { lo: 0, hi: 0 }
+    let leaf_a: blood.SurfaceExprId = blood.Ordinal.of(f_braced.c.s.exprs.len())
+    f_braced.c.s.exprs.push(blood.SurfaceExpr { span: zero_span, kind: .Path { name: "a" } })
+    let leaf_0: blood.SurfaceExprId = blood.Ordinal.of(f_braced.c.s.exprs.len())
+    f_braced.c.s.exprs.push(blood.SurfaceExpr { span: zero_span, kind: .Lit { spelling: "0" } })
+    let cur = leaf_0
+    for _ in 0..MAX_RESOLVE_DEPTH {
+        let blk: blood.SurfaceExprId = blood.Ordinal.of(f_braced.c.s.exprs.len())
+        f_braced.c.s.exprs.push(blood.SurfaceExpr {
+            span: zero_span, kind: .Block { stmts: [], tail: .Some(cur) },
+        })
+        let next: blood.SurfaceExprId = blood.Ordinal.of(f_braced.c.s.exprs.len())
+        f_braced.c.s.exprs.push(blood.SurfaceExpr {
+            span: zero_span,
+            kind: .If { cond: leaf_a, then_branch: leaf_0, else_branch: .Some(blk) },
+        })
+        cur = next
+    }
+    f_braced.c.expr_offset = 11
+    f_braced.c.expr_end = 22
+    let braced_rej = try { let _ = expr(mut f_braced.c, f_braced.scope, cur)?; false } catch {
+        blood.Rejected { diags } => ecp_is_depth_reject(diags)
+        blood.Unsupported => false
+    }
+    assert braced_rej
+    assert f_braced.c.depth == 0
+    assert f_braced.c.wire_extra == 0
+    assert f_braced.c.expr_offset == 11
+    assert f_braced.c.expr_end == 22
+
+    // Synthetic cyclic Surface nodes terminate cleanly and restore depth, wire_extra, and spans.
+    let f_cyc = fixture("namespace t\nfn f(a: bool) -> u64 { 0 }", [])?
+    let lit: blood.SurfaceExprId = blood.Ordinal.of(f_cyc.c.s.exprs.len())
+    f_cyc.c.s.exprs.push(blood.SurfaceExpr { span: zero_span, kind: .Lit { spelling: "0" } })
+    let cyc_span = blood.TextSpan { lo: 3, hi: 9 }
+    let cyc_if: blood.SurfaceExprId = blood.Ordinal.of(f_cyc.c.s.exprs.len())
+    f_cyc.c.s.exprs.push(blood.SurfaceExpr {
+        span: cyc_span, kind: .If { cond: lit, then_branch: lit, else_branch: .Some(cyc_if) },
+    })
+    let cyc_bin: blood.SurfaceExprId = blood.Ordinal.of(f_cyc.c.s.exprs.len())
+    f_cyc.c.s.exprs.push(blood.SurfaceExpr {
+        span: cyc_span, kind: .Binary { op: .Add, lhs: cyc_bin, rhs: lit },
+    })
+    let cyc_dot: blood.SurfaceExprId = blood.Ordinal.of(f_cyc.c.s.exprs.len())
+    f_cyc.c.s.exprs.push(blood.SurfaceExpr {
+        span: cyc_span,
+        kind: .DotCall { recv: cyc_dot, member: "add", member_hi: 0, type_args: [], args: [] },
+    })
+    for root in [cyc_if, cyc_bin, cyc_dot] {
+        f_cyc.c.wire_extra = 2
+        f_cyc.c.expr_offset = 17
+        f_cyc.c.expr_end = 29
+        let ok = try { let _ = expr(mut f_cyc.c, f_cyc.scope, root)?; false } catch {
+            blood.Rejected { diags } => ecp_is_depth_reject(diags)
+            blood.Unsupported => false
+        }
+        assert ok
+        assert f_cyc.c.depth == 0
+        assert f_cyc.c.wire_extra == 2
+        assert f_cyc.c.expr_offset == 17
+        assert f_cyc.c.expr_end == 29
+    }
+}
+
+test "flat chains past MAX_RESOLVE_DEPTH pass full type and ownership check" {
+    let hdr = "namespace std\npub trait Copy {}\npub trait Clone {}\npub trait Discard {}\n"
+    for count in [200u64, 400] {
+        let if_body = "namespace t\nfn f(a: u64) -> u64 {\n"
+        for i in 0..count {
+            if i == 0 { if_body.push("    if a == 0 { 0 }\n") }
+            else { if_body.push("    else if a == ${i} { ${i} }\n") }
+        }
+        if_body.push("    else { 0 }\n}")
+        assert blood.own.compile_probe_closed("${hdr}${if_body}", ".f")?.verdict == "accepted"
+
+        let or_body = "namespace t\nfn f(a: bool) -> bool {\n    a"
+        for _ in 0..count { or_body.push(" || a") }
+        or_body.push("\n}")
+        assert blood.own.compile_probe_closed("${hdr}${or_body}", ".f")?.verdict == "accepted"
+
+        let add_body = "namespace t\nfn f(a: u64) -> u64 {\n    a"
+        for i in 0..count { add_body.push(" + ${i}") }
+        add_body.push("\n}")
+        assert blood.own.compile_probe_closed("${hdr}${add_body}", ".f")?.verdict == "accepted"
+
+        let dot_body = "namespace t\nstruct Acc { n: u64 }\n"
+        dot_body.push("pub fn Acc.add(a: Acc, k: u64) -> Acc { Acc { n: a.n + k } }\n")
+        dot_body.push("fn f(b: Acc) -> u64 {\n    b")
+        for i in 0..count { dot_body.push(".add(${i})") }
+        dot_body.push(".n\n}")
+        assert blood.own.compile_probe_closed("${hdr}${dot_body}", ".f")?.verdict == "accepted"
+    }
+}
