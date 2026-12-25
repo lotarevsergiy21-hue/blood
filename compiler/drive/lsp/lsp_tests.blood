@@ -4119,3 +4119,90 @@ test "lsp_backend: initialize resolves external workspace store read-only and re
         assert be_env.cfg.db == ""
     }
 }
+
+test "lsp_backend: cross-file go-to-definition maps open target span forward on syntax error" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-xfile-stale-def")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/probe"
+        std.os.mkdir_all(root)?
+        lt_put("$root/package.blood", "Package { name: \"probe\" }\n")?
+
+        let main_v1 = "pub fn target() -> u64 { 42 }\n"
+        let other_src = "pub fn caller() -> u64 { target() }\n"
+        lt_put("$root/main.blood", main_v1)?
+        lt_put("$root/other.blood", other_src)?
+
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let main_uri = blood.lsp.path_to_uri("$root/main.blood")?
+        let other_uri = blood.lsp.path_to_uri("$root/other.blood")?
+        let be = lsp_backend_new(LspBackendConfig { identity: k2r_identity()? })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(
+            mut be,
+            .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 },
+        )
+        let _ = lsp_backend_handle(
+            mut be,
+            .DidOpen { doc: lt_doc(main_uri.clone(), 1, main_v1.clone()) },
+        )
+        let _ = lsp_backend_handle(
+            mut be,
+            .DidOpen { doc: lt_doc(other_uri.clone(), 1, other_src.clone()) },
+        )
+
+        let call_off = lt_find_byte(other_src, "target()")
+        lt_assert_loc_at(
+            lt_def_at(mut be, other_uri, 1, other_src, call_off),
+            main_uri, main_v1, 7, 6,
+        )
+
+        // Insert a syntax error line above `target` in `main.blood` without saving.
+        let main_v2 = ")\npub fn target() -> u64 { 42 }\n"
+        let r2 = lsp_backend_handle(
+            mut be,
+            .DidChange { doc: lt_doc(main_uri.clone(), 2, main_v2.clone()) },
+        )
+        let .Some((_, diags)) = lt_diags_for(r2, main_uri) else {
+            assert false
+            return
+        }
+        assert diags.len() >= 1
+        let want_v2 = lt_find_byte(main_v2, "target()")
+        lt_assert_loc_at(
+            lt_def_at(mut be, other_uri, 1, other_src, call_off),
+            main_uri, main_v2, want_v2, 6,
+        )
+
+        // WorkspaceSymbols also reports the live shifted line while `main.blood` fails to parse.
+        let wsym = lsp_backend_handle(
+            mut be,
+            .WorkspaceSymbols {
+                id: blood.lsp.RpcId.Int { value: 2 },
+                query: "target",
+                docs: [],
+                token: 1,
+            },
+        )
+        let .WorkspaceSymbols { result, .. } = wsym else {
+            assert false
+            return
+        }
+        assert result.len() == 1
+        lt_assert_loc_at(.Some(result[0].location.clone()), main_uri, main_v2, want_v2, 6)
+
+        // Removing the newline above shifts the target back up while syntax stays broken.
+        let main_v3 = ")pub fn target() -> u64 { 42 }\n"
+        let _ = lsp_backend_handle(
+            mut be,
+            .DidChange { doc: lt_doc(main_uri.clone(), 3, main_v3.clone()) },
+        )
+        let want_v3 = lt_find_byte(main_v3, "target()")
+        lt_assert_loc_at(
+            lt_def_at(mut be, other_uri, 1, other_src, call_off),
+            main_uri, main_v3, want_v3, 6,
+        )
+    }
+}
+

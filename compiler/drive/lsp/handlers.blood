@@ -398,9 +398,27 @@ priv fn lsp_def_location(
 ) -> Option<blood.lsp.Location> needs { std.sys.Fs } {
     if target.is_upstream_std || !target.has_span || target.path.len() == 0u64 { return .None }
     let uri = lsp_uri_for_rel(be, be.uri_by_rel, target.path) ?? return .None
-    // Prefer the last-good snapshot for open documents because `selection_span` was computed
-    // against that snapshot rather than an unindexed syntax-errored live buffer.
-    let range = lsp_cached_snapshot_range(be, target.path, target.selection_span, mut cache) ?? return .None
+    // `selection_span` is relative to the last-good snapshot (or disk when closed), so when the
+    // target document is open with newer unindexed edits, map the span forward into the live
+    // buffer just like `lsp_same_doc_location`.
+    let is_external = blood.drive_core.pkg_external_dir(target.path)
+    let range = if !is_external && be.open_docs.get_view_str(uri) is .Some(live_doc) {
+        let enc = be.encoding
+        let span = target.selection_span
+        lsp_with_file_text_range(
+            be, be.uri_by_rel, target.path, mut cache, .Snapshot,
+            { snap, idx =>
+                if snap == live_doc.text {
+                    span.to_range(idx, snap, enc)
+                } else {
+                    lsp_map_span_to_live(snap, live_doc.text, span)
+                        .to_range(live_doc.index, live_doc.text, enc)
+                }
+            },
+        )
+    } else {
+        lsp_cached_snapshot_range(be, target.path, target.selection_span, mut cache)
+    } ?? return .None
     .Some(blood.lsp.Location { uri, range })
 }
 
