@@ -1503,7 +1503,7 @@ fn confirm_guided(mut out: TestObservation, t: SelectedTest, m: compiler.BirModu
         if verdict is .Fail { kind, func, site, detail, .. } && replay is .Fail { kind: k, func: f, site: s, detail: nd, .. } {
             return compiler.trap_code(k) == compiler.trap_code(kind) && f == func && s == site && extract_fail_tag(detail) == extract_fail_tag(nd)
         }
-        return verdict is .Errored && replay is .Errored
+        return verdict is .Errored { tag, .. } && replay is .Errored { tag: rt, .. } && tag == rt
     }
     false
 }
@@ -1636,7 +1636,7 @@ fn observe_failure(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: 
         .Skipped { reason, .. } => { out.stop = .Skipped; out.detail = reason.clone(); return }
         .Gap { .. } | .NoSeed => { out.stop = .Gap; out.seed = a.seed; return }
         .Drift { .. } => { out.stop = .Drift; out.seed = a.seed; return }
-        .Errored { .. } => out.detail = "test returned an error"
+        .Errored { tag, .. } => out.detail = vm_test_error_detail(t.name, tag, "")
         .Failed { .. } => ()
     }
     out.stop = .Failed
@@ -1752,9 +1752,89 @@ fn vm_step_budget(t: SelectedTest, p: TestPolicy, cone_units: u64) -> u64 {
     if may_cutover_native(t, p) { vm_test_steps(cone_units, false) } else { VM_TEST_STEPS }
 }
 
+priv struct VmObserveOut {
+    priv captured: Option<blood.eval.TraceCapture>
+    priv error_tag: u32 = 0
+}
+
+/// Formats a VM test failure returned via `?` or `fail`, matching `compiler.CHK_PROP_ERR_FMT`
+/// when `tag` is non-zero and keeping the legacy message for untagged synthetic errors.
+priv fn vm_test_error_detail(name: str, tag: u32, err_name: str) -> str {
+    if tag == 0 { return "test returned an error" }
+    let label = if err_name.len() > 0 { err_name } else { "unknown" }
+    let msg = "blood failure: test $name returned error $label (tag $tag)"
+    "$msg, propagated by '?' or 'fail'"
+}
+
+/// Resolves 1-based error `tag` of singleton test function `entry` (the test body, not the
+/// dispatch wrapper) in `prog` to its display name, checking the signature's `fails` list first
+/// and then the linked result enum's error type.
+priv fn vm_test_error_name(
+    prog: blood.query.ClosedBundle,
+    vt: VmTestModule,
+    entry: u32,
+    tag: u32,
+) -> str {
+    if tag == 0 { return "" }
+    let err_idx = tag.to_u64() - 1
+    if prog.entry is .Tests { cases, .. } && cases.len() == 1 {
+        if prog.unit_by_id.lookup(cases[0].unit_id) is .Some(ui) && ui < prog.units.len() {
+            if prog.def_rows.lookup(prog.units[ui].content) is .Some(row) {
+                let r = row.to_u64()
+                let spelled = (try { blood.link.failure_error_names(r, prog.sigs)? }).ok()
+                if spelled is .Some(names)
+                    && err_idx < names.len()
+                    && names[err_idx].len() > 0
+                {
+                    return names[err_idx].clone()
+                }
+            }
+        }
+    }
+    let m = vt.module
+    let ei = entry.to_u64()
+    if ei >= m.functions.len() { return "" }
+    let fn_ = m.functions[ei].function
+    let enum_def: Option<compiler.BirEnumDef> = match fn_.fails {
+        .Some(ed) => .Some(ed.clone())
+        .None => {
+            let rty = fn_.return_type.to_u64()
+            if rty < m.types.len() && m.types[rty] is .Enum(rdef) {
+                for ed in m.enums {
+                    if ed.def == rdef { break .Some(ed.clone()) }
+                } else { Option<compiler.BirEnumDef>.None }
+            } else { .None }
+        }
+    }
+    let .Some(ed) = enum_def else { return "" }
+    let vi = tag.to_u64()
+    if vi >= ed.variants.len() || ed.variants[vi].fields.len() == 0 { return "" }
+    let fty = ed.variants[vi].fields[0].ty.to_u64()
+    if fty >= m.types.len() { return "" }
+    let def: u32 = match m.types[fty] {
+        .Struct(d) | .Enum(d) => d
+        _ => return ""
+    }
+    let di = def.to_u64()
+    if di >= vt.row_hashes.len() { return "" }
+    if prog.def_rows.lookup(vt.row_hashes[di]) is .Some(row)
+        && row.to_u64() < prog.sigs.names.len()
+    {
+        return prog.sigs.names[row.to_u64()].clone()
+    }
+    ""
+}
+
 /// One deadline per case, one exact input generator shared with the native lane.
 /// The ring observes this dispatch, not a second explanatory execution.
-fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget) -> Option<blood.eval.TraceCapture> {
+priv fn observe_vm_cases_raw(
+    mut out: TestObservation,
+    t: SelectedTest,
+    p: TestPolicy,
+    m: compiler.BirModule,
+    mut ix: blood.eval.TestIndex,
+    budget: blood.eval.Budget,
+) -> VmObserveOut {
     let target_os = vm_target_os(t.target)
     // Auto hands a slow pure case to the native lane. Bound each case's interpreter wall clock
     // well below the native limit, and report expiry as a gap: a cutover is not a verdict.
@@ -1779,7 +1859,12 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
         let input = if searching { guided_words(mut g, t, i) } else { selected_words(t, p.source, seed, i) }
         let (words, tape) = match input {
             .Ok(pair) => pair
-            .Err(why) => { out.stop = .Drift; out.detail = why; out.seed = .Some(seed); return kept }
+            .Err(why) => {
+                out.stop = .Drift
+                out.detail = why
+                out.seed = .Some(seed)
+                return VmObserveOut { captured: kept }
+            }
         }
         let cap = blood.eval.TraceCapture { tape, ring: blood.eval.TraceRing { on: p.trace }, keep_frames: true }
         let schedule = if t.abi.kind is .Single { blood.eval.FIBER_SEED } else { seed }
@@ -1791,14 +1876,14 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
                 out.stop = .Gap; out.seed = .Some(seed)
                 out.detail = "VM wall-clock cutover (${case_ms} ms)"
                 out.rerun = "blood test ${sim_shell_arg(t.name)} --engine native"
-                return .None
+                return VmObserveOut { captured: .None }
             }
             vm_timeout(mut out, t, p, seed, prop_default && i == 0u64)
-            return if p.trace { .Some(cap) } else { .None }
+            return VmObserveOut { captured: if p.trace { .Some(cap) } else { .None } }
         }
         if verdict is .Gap { what } {
             out.stop = .Gap; out.detail = what.clone()
-            return if p.trace { .Some(cap) } else { .None }
+            return VmObserveOut { captured: if p.trace { .Some(cap) } else { .None } }
         }
         out.ran += 1
         // Check skip before `sim_drift` so skipping before consuming a strict-replay witness keeps
@@ -1810,11 +1895,11 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
             out.steps = out.steps.wrapping_add(steps)
             out.stop = .Skipped
             out.detail = reason.clone()
-            return if p.trace { .Some(cap) } else { .None }
+            return VmObserveOut { captured: if p.trace { .Some(cap) } else { .None } }
         }
         if sim_drift(cap.tape) is .Some(why) {
             out.stop = .Drift; out.detail = why; out.seed = .Some(seed)
-            return if p.trace { .Some(cap) } else { .None }
+            return VmObserveOut { captured: if p.trace { .Some(cap) } else { .None } }
         }
         let is_rejected = if cap.tape is .Some(tp) { tp.rejected } else { false }
         // A spent step budget is not a verdict: the native lane runs the same case with its full
@@ -1825,7 +1910,7 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
             out.stop = .Gap; out.seed = .Some(seed)
             out.detail = if cutover { "VM step-budget cutover" } else { "the VM stopped without a verdict (trap ${compiler.trap_code(kind)})" }
             let want = p.trace || (!cutover && cap.frames.len() > 0)
-            return if want { .Some(cap) } else { .None }
+            return VmObserveOut { captured: if want { .Some(cap) } else { .None } }
         }
         // Arena 2: on `prop`, a `.Fail` or `.Errored` verdict is always a real failure even when
         // the guest called `reject()`; only a cleanly rejected pass is skipped.
@@ -1857,10 +1942,11 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
             out.stop = .Failed; out.stop_note = TestStopNote.UnconfirmedGuided; out.seed = .Some(seed)
             out.detail = "guided case failed; strict tape could not be confirmed"
             out.rerun = "blood test ${sim_shell_arg(t.name)} --fuzz ${out.ran} --engine vm"
-            return attach
+            return VmObserveOut { captured: attach }
         }
+        let error_tag = if end is .Errored { tag, .. } { tag } else { 0 }
         observe_failure(mut out, t, p, m, mut ix, budget, end, at, move spans)
-        return attach
+        return VmObserveOut { captured: attach, error_tag }
     }
     if out.ran == 0 {
         out.stop = .Gap; out.detail = "no cases executed"
@@ -1877,13 +1963,13 @@ fn observe_vm_cases_raw(mut out: TestObservation, t: SelectedTest, p: TestPolicy
         out.stop = if is_prop && !(p.source is .Replay) { .Failed } else { .Gap }; out.stop_note = TestStopNote.AllRejected
         out.detail = if is_prop && !(p.source is .Replay) { "all ${rejected} trial(s) were rejected" } else { "all ${rejected} case(s) were rejected" }
     }
-    kept
+    VmObserveOut { captured: kept }
 }
 
 fn observe_vm_cases(t: SelectedTest, p: TestPolicy, m: compiler.BirModule, mut ix: blood.eval.TestIndex, budget: blood.eval.Budget) -> TestObservation {
     let out = TestObservation { engine: .Vm, stop: .Complete }
-    let captured = observe_vm_cases_raw(mut out, t, p, m, mut ix, budget)
-    if captured is .Some(cap) { observe_trace(mut out, m, cap) }
+    let obs = observe_vm_cases_raw(mut out, t, p, m, mut ix, budget)
+    if obs.captured is .Some(cap) { observe_trace(mut out, m, cap) }
     out
 }
 
@@ -1914,7 +2000,14 @@ pub fn vm_routes(prog: blood.query.ClosedBundle, t: SelectedTest, p: TestPolicy)
     }
     let max_steps = vm_step_budget(t, p, prog.units.len())
     let out = TestObservation { engine: .Vm, stop: .Complete }
-    let captured = observe_vm_cases_raw(mut out, t, p, vt.module, mut ix, blood.eval.Budget { max_steps, max_allocs: VM_TEST_ALLOCS })
-    if captured is .Some(cap) { observe_trace_in(mut out, vt.module, cap, sim_bundle_fn_names(prog)) }
+    let vm_budget = blood.eval.Budget { max_steps, max_allocs: VM_TEST_ALLOCS }
+    let obs = observe_vm_cases_raw(mut out, t, p, vt.module, mut ix, vm_budget)
+    if out.stop is .Failed && obs.error_tag != 0 {
+        let err_name = vm_test_error_name(prog, vt, entry, obs.error_tag)
+        out.detail = vm_test_error_detail(t.name, obs.error_tag, err_name)
+    }
+    if obs.captured is .Some(cap) {
+        observe_trace_in(mut out, vt.module, cap, sim_bundle_fn_names(prog))
+    }
     out
 }

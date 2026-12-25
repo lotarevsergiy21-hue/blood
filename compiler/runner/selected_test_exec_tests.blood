@@ -2359,3 +2359,115 @@ test "K2 native prop isolation, non-reproducing reruns, and malformed exits" {
         assert exit0_iso_obs.ran == 3 && exit0_iso_obs.detail.contains("iso early boom")
     }
 }
+test "VM returned-error detail formats tag and resolves error name from bundle metadata" {
+    assert vm_test_error_detail("repro.a", 0, "") == "test returned an error"
+    let want_named = "blood failure: test repro.a returned error std.NotFound (tag 1), "
+    assert vm_test_error_detail("repro.a", 1, "std.NotFound")
+        == "${want_named}propagated by '?' or 'fail'"
+    let want_anon = "blood failure: test repro.a returned error unknown (tag 2), "
+    assert vm_test_error_detail("repro.a", 2, "") == "${want_anon}propagated by '?' or 'fail'"
+
+    let link = pw_link(.Pure, blood.query.TestCasePlan.single())
+    let t = pw_resolve(link, TestPolicy { engine: .Vm })?
+    let prog = pw_singleton_bundle(t)
+    let err_hash = blood.query.cd_hash(909)
+    prog.sigs.names = ["std.NotFound"]
+    prog.def_rows.insert(err_hash, 0)
+
+    let err_enum = compiler.BirEnumDef {
+        def: 2,
+        variants: [
+            compiler.BirVariantDef { name: "Ok", fields: [], field_ranges: [] },
+            compiler.BirVariantDef {
+                name: "Err_1",
+                fields: [compiler.BirField { name: "v", ty: 3 }],
+                field_ranges: [.None],
+            },
+        ],
+        group: [],
+    }
+    let test_fn = blood.eval.interp_function(
+        1,
+        [blood.eval.interp_block(
+            0,
+            [
+                .MakeStruct { dst: 0, struct_hash: 3, fields: [] },
+                .MakeEnum { dst: 1, enum_hash: 2, variant_idx: 1, fields: [0] },
+            ],
+            blood.eval.interp_ret(1),
+        )],
+        [3, 4],
+        [],
+        [],
+    )
+    test_fn.function.return_type = 4
+    test_fn.function.fails = .Some(err_enum.clone())
+    let d_entry = blood.eval.interp_block(
+        0,
+        [.LoadPlace { dst: 0, place: blood.eval.interp_root(0) }],
+        compiler.BirTerminator.Switch {
+            discr: 0,
+            discr_ty: .U64,
+            cases: [compiler.BirSwitchCase { case: 0, block: 1 }],
+            default_bb: 3,
+        },
+    )
+    let d_t0 = blood.eval.interp_block(
+        1,
+        [
+            .Call { dst: 1, callee: 1, args: [] },
+            .ExtractEnumTag { dst: 4, enum_hash: 2, src: 1 },
+        ],
+        compiler.BirTerminator.Switch {
+            discr: 4,
+            discr_ty: .U64,
+            cases: [compiler.BirSwitchCase { case: 0, block: 2 }],
+            default_bb: 4,
+        },
+    )
+    let d_done = blood.eval.interp_block(
+        2, [.Const { dst: 2, value: .Unit }], blood.eval.interp_ret(2),
+    )
+    let d_trap = blood.eval.interp_block(3, [], .Trap { kind: .BoundsCheck, origin: .None })
+    let d_fail = blood.eval.interp_block(
+        4,
+        [
+            .Const { dst: 3, value: .Bool(false) },
+            .LoadPlace { dst: 5, place: blood.eval.interp_root(0) },
+            .TestCheck { site: 5, ok: 3 },
+        ],
+        .Jump { target: 2 },
+    )
+    let disp = blood.eval.interp_function(
+        0,
+        [d_entry, d_t0, d_done, d_trap, d_fail],
+        [0, 4, 5, 1, 0, 0],
+        [blood.eval.interp_slot(0, 0)],
+        [compiler.BirParam { name: "idx", slot: 0, ty: 0, convention: .Read }],
+    )
+    disp.function.return_type = 5
+    let m = blood.eval.interp_module([disp, test_fn])
+    m.types.push(.Struct(3))
+    m.types.push(.Enum(2))
+    m.types.push(.Unit)
+    m.structs.push(compiler.BirStructDef { def: 3, fields: [], field_ranges: [] })
+    m.enums.push(err_enum)
+
+    let vt = VmTestModule {
+        module: m.clone(),
+        gaps: [],
+        row_hashes: [blood.zero_hash(), blood.zero_hash(), blood.zero_hash(), err_hash],
+    }
+    assert vm_test_error_name(prog, vt, 1, 1) == "std.NotFound"
+    assert vm_test_error_name(prog, vt, 1, 2) == ""
+    let m_no_fails = m.clone()
+    m_no_fails.functions[1].function.fails = .None
+    let vt_enum = VmTestModule { module: m_no_fails, gaps: [], row_hashes: vt.row_hashes.clone() }
+    assert vm_test_error_name(prog, vt_enum, 1, 1) == "std.NotFound"
+
+    let obs = pw_observe(t, TestPolicy { engine: .Vm }, m)
+    assert obs.stop is .Failed
+    assert !obs.detail.contains("assertion_failed")
+    assert obs.detail.contains("(tag 1)")
+    assert obs.frames.len() == 0
+}

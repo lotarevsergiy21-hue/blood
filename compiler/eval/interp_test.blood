@@ -7,8 +7,8 @@ pub enum TestVerdict {
     Pass { steps: u64 }
     Skipped { reason: str, steps: u64 }
     Fail { kind: compiler.BirTrapKind, func: u32, steps: u64, site: Option<u32>, detail: str = "" }
-    /// A fallible test returned its failure variant: its native run names the error.
-    Errored { steps: u64 }
+    /// A fallible test returned its failure variant (`tag` is 1-based, or 0 when omitted).
+    Errored { steps: u64, tag: u32 = 0 }
     Gap { what: str }
 }
 
@@ -72,15 +72,22 @@ priv fn eval_verdict_deadline<C: EvalDeadline>(m: compiler.BirModule, index: Vec
         if has_fails {
             match heap_try_get(h, heap_id(ans.value)?)? {
                 .Enum { variant: 0, .. } => .Pass(ans.steps)
-                .Enum => .Errored(ans.steps)
+                .Enum { variant, .. } => .Errored { steps: ans.steps, tag: variant }
                 _ => .Gap("fallible test returned non-enum value")
             }
         } else { .Pass(ans.steps) }
     } catch {
         Trap { kind, func, steps, site, detail } => {
             let skipped = std.mem.replace(mut clk.test_skip, .None)
+            let err_tag = std.mem.replace(mut clk.test_error_tag, .None)
             if kind is .AssertionFailed && skipped is .Some(reason) {
                 .Skipped { reason, steps }
+            } else if kind is .AssertionFailed && err_tag is .Some(tag) {
+                if !cap.ring.on {
+                    cap.frames = []
+                    cap.frames_omitted = 0
+                }
+                .Errored { steps, tag }
             } else {
                 .Fail { kind, func, steps, site, detail }
             }

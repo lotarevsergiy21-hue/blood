@@ -2581,3 +2581,170 @@ test "fiber_host Spawn with out-of-frame dst leaves fiber_tid, frames, and heap 
     assert clk.fiber_tid == 0u64 && clk.frames == 1u64 && clk.lent_bytes == 0u64
     assert heap_cell_count(h) == cells0 && h.banks.len() == banks0
 }
+/// Builds a report-ABI dispatch module mirroring `dispatch_solved_unit`:
+/// - case 0: fallible test returning error variant `err_tag` (1-based)
+/// - case 1: fallible test returning `Ok` (variant 0)
+/// - case 2: fallible test tripping an explicit `TestCheck` inside its own frame
+priv fn dispatch_fallible_module(err_tag: u32) -> compiler.BirModule {
+    let read = compiler.ParamConvention.Read
+    let d_entry = interp_block(
+        0,
+        [.LoadPlace { dst: 0, place: interp_root(0) }],
+        compiler.BirTerminator.Switch {
+            discr: 0,
+            discr_ty: .U64,
+            cases: [
+                compiler.BirSwitchCase { case: 0, block: 1 },
+                compiler.BirSwitchCase { case: 1, block: 2 },
+                compiler.BirSwitchCase { case: 2, block: 3 },
+            ],
+            default_bb: 5,
+        },
+    )
+    let d_t0 = interp_block(
+        1,
+        [
+            .Call { dst: 1, callee: 1, args: [] },
+            .ExtractEnumTag { dst: 6, enum_hash: 4, src: 1 },
+        ],
+        compiler.BirTerminator.Switch {
+            discr: 6,
+            discr_ty: .U64,
+            cases: [compiler.BirSwitchCase { case: 0, block: 4 }],
+            default_bb: 6,
+        },
+    )
+    let d_t1 = interp_block(
+        2,
+        [
+            .Call { dst: 2, callee: 2, args: [] },
+            .ExtractEnumTag { dst: 7, enum_hash: 4, src: 2 },
+        ],
+        compiler.BirTerminator.Switch {
+            discr: 7,
+            discr_ty: .U64,
+            cases: [compiler.BirSwitchCase { case: 0, block: 4 }],
+            default_bb: 6,
+        },
+    )
+    let d_t2 = interp_block(
+        3,
+        [
+            .Call { dst: 3, callee: 3, args: [] },
+            .ExtractEnumTag { dst: 8, enum_hash: 4, src: 3 },
+        ],
+        compiler.BirTerminator.Switch {
+            discr: 8,
+            discr_ty: .U64,
+            cases: [compiler.BirSwitchCase { case: 0, block: 4 }],
+            default_bb: 6,
+        },
+    )
+    let d_done = interp_block(4, [.Const { dst: 4, value: .Unit }], interp_ret(4))
+    let d_trap = interp_block(5, [], .Trap { kind: .BoundsCheck, origin: .None })
+    let d_fail = interp_block(
+        6,
+        [
+            .Const { dst: 5, value: .Bool(false) },
+            .LoadPlace { dst: 9, place: interp_root(0) },
+            .TestCheck { site: 9, ok: 5 },
+        ],
+        .Jump { target: 4 },
+    )
+    let dispatch = interp_function(
+        0,
+        [d_entry, d_t0, d_t1, d_t2, d_done, d_trap, d_fail],
+        [0, 3, 3, 3, 4, 1, 0, 0, 0, 0],
+        [interp_slot(0, 0)],
+        [compiler.BirParam { name: "idx", slot: 0, ty: 0, convention: read }],
+    )
+    dispatch.function.return_type = 4
+
+    let fails_def = compiler.BirEnumDef { def: 4, variants: [], group: [] }
+    let t0 = interp_function(
+        1,
+        [interp_block(
+            0,
+            [.MakeEnum { dst: 0, enum_hash: 4, variant_idx: err_tag, fields: [] }],
+            interp_ret(0),
+        )],
+        [3],
+        [],
+        [],
+    )
+    t0.function.return_type = 3
+    t0.function.fails = .Some(fails_def.clone())
+
+    let t1 = interp_function(
+        2,
+        [interp_block(
+            0,
+            [.MakeEnum { dst: 0, enum_hash: 4, variant_idx: 0, fields: [] }],
+            interp_ret(0),
+        )],
+        [3],
+        [],
+        [],
+    )
+    t1.function.return_type = 3
+    t1.function.fails = .Some(fails_def.clone())
+
+    let t2 = interp_function(
+        3,
+        [interp_block(
+            0,
+            [
+                .Const { dst: 0, value: .Bool(false) },
+                interp_u(1, 77),
+                .TestCheck { site: 1, ok: 0 },
+                .MakeEnum { dst: 2, enum_hash: 4, variant_idx: 0, fields: [] },
+            ],
+            interp_ret(2),
+        )],
+        [1, 0, 3],
+        [],
+        [],
+    )
+    t2.function.return_type = 3
+    t2.function.fails = .Some(fails_def)
+
+    let m = interp_module([dispatch, t0, t1, t2])
+    m.types.push(.Enum(4))
+    m.types.push(.Unit)
+    m
+}
+
+test "report dispatch surfaces fallible test error tag as Errored without dispatch frame" {
+    let m1 = dispatch_fallible_module(1)
+    let ix1 = test_index(m1)
+    let cap = TraceCapture { keep_frames: true }
+    let cov = EdgeCoverage {}
+    let timed = eval_selected_case(
+        m1, mut ix1, [], FIBER_SEED, Budget { max_steps: 256 }, .None, mut cap, mut cov, 0,
+    )
+    assert timed is .Finished { verdict: .Errored { tag: 1, .. } }
+    assert cap.frames.len() == 0
+    assert cap.frames_omitted == 0
+
+    let m2 = dispatch_fallible_module(2)
+    let ix2 = test_index(m2)
+    assert eval_test_case_in(m2, mut ix2, 0, [], Budget { max_steps: 256 }, .None)
+        is .Errored { tag: 2, .. }
+    assert eval_test_case_in(m2, mut ix2, 1, [], Budget { max_steps: 256 }, .None) is .Pass
+    assert eval_test_case_in(m2, mut ix2, 2, [], Budget { max_steps: 256 }, .None)
+        is .Fail { kind: .AssertionFailed, site: .Some(77), .. }
+
+    // With tracing enabled, frames and trace events remain populated on Errored.
+    let ix_tr = test_index(m1)
+    let cap_tr = TraceCapture { ring: TraceRing { on: true }, keep_frames: true }
+    let cov_tr = EdgeCoverage {}
+    let timed_tr = eval_selected_case(
+        m1, mut ix_tr, [], FIBER_SEED, Budget { max_steps: 256 }, .None, mut cap_tr, mut cov_tr, 0,
+    )
+    assert timed_tr is .Finished { verdict: .Errored { tag: 1, .. } }
+    assert cap_tr.frames.len() > 0
+    assert cap_tr.ring.written > 0
+
+    // Direct fallible entry also reports its 1-based tag.
+    assert eval_test_fn(m2, 1, [], Budget { max_steps: 64 }, .None) is .Errored { tag: 2, .. }
+}
