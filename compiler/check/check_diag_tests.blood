@@ -1,0 +1,109 @@
+/// Regression tests for checker diagnostics on missing generic associated functions, multi-hop
+/// dot-candidate type-mismatch evidence slots, and enum struct patterns in `catch` arms.
+namespace blood.check
+
+priv fn check_first_diag(
+    src: str,
+    home: str,
+) -> Option<blood.Diag> fails { blood.Unsupported } {
+    try {
+        let _ = ct_check_program_at(src, home, "src/main.blood")?
+        .None
+    } catch {
+        blood.Rejected { diags } => if diags.len() == 0 { .None } else { .Some(diags[0].clone()) }
+        _ => ?
+    }
+}
+
+priv fn check_diag_word(d: blood.Diag, index: u64) -> str {
+    if index >= d.args.len() { return "" }
+    match d.args[index] {
+        .Word { text } => text.clone()
+        _ => ""
+    }
+}
+
+test "missing associated function on generic struct reports unbound_name" {
+    let hdr = """
+namespace repro
+pub struct Plain { x: u64 }
+pub struct Boxed<T> { x: T }
+pub struct Defaulted<T = u64> { x: T }
+pub fn Boxed.make<T>(move v: T) -> Boxed<T> { Boxed { x: move v } }
+pub enum Opt<T> { None, Some(T) }
+pub trait Mk { fn mk() -> Self }
+pub struct AtomicBool { v: bool }
+pub struct Shared<T> { priv ptr: u64 }
+pub fn Shared.new_atomic(init: bool) -> Shared<AtomicBool> { Shared { ptr: 0 } }
+pub fn Shared.with<T>(s: Shared<T>, f: T -> ()) { let _ = s; let _ = f }
+pub fn Shared.release_atomic(move s: Shared<AtomicBool>) { let _ = s }
+"""
+    let shared_src = """
+${hdr}pub fn entry() {
+    let s: Shared<AtomicBool> = Shared.new_atomic(false)
+    Shared.with_atomic(s, { flag => let _ = flag })
+    Shared.release_atomic(move s)
+}
+"""
+    let shared_diag = check_first_diag(shared_src, "repro.entry")?
+    assert shared_diag is .Some
+    let .Some(sd) = shared_diag else { return }
+    assert sd.code is .UnboundName
+    assert blood.diag_fix(sd) == ""
+    assert !blood.resolve.unbound_means_local(sd)
+    assert sd.args.len() == 2
+    assert check_diag_word(sd, 0) == "repro.Shared.with_atomic"
+    let want_shared = "repro.Shared.with_atomic is not bound: "
+    let want_tail = "`repro.Shared` has no associated function `with_atomic`"
+    assert check_diag_word(sd, 1) == "${want_shared}${want_tail}"
+
+    let gen_src = "${hdr}pub fn entry() { Boxed.nope() }\n"
+    let .Some(gd) = check_first_diag(gen_src, "repro.entry")? else { assert false; return }
+    assert gd.code is .UnboundName
+    assert check_diag_word(gd, 0) == "repro.Boxed.nope"
+
+    // Generic enum keeps variant-miss UnknownField; generic real trait op keeps Generics gap.
+    let enum_src = "${hdr}pub fn entry() -> u64 { let _ = Opt.Missing(1u64); 0 }\n"
+    let .Some(ed) = check_first_diag(enum_src, "repro.entry")? else { assert false; return }
+    assert ed.code is .UnknownField
+    assert blood.unknown_field_is_variant(ed)
+
+    let trait_src = """
+namespace repro
+pub trait Mk { fn mk() -> Self }
+pub struct Boxed<T> { x: T }
+pub fn entry() { let _ = Boxed.mk() }
+"""
+    let trait_gap = try {
+        let _ = ob_check_program_dots(trait_src, "mk", [0])?
+        false
+    } catch {
+        blood.Unsupported { feature, .. } => feature is .Generics
+        blood.Rejected => false
+    }
+    assert trait_gap
+
+    // Non-generic and explicit-arg misses stay on TraitImpl.
+    let plain_src = "${hdr}pub fn entry() { Plain.nope() }\n"
+    let .Some(pd) = check_first_diag(plain_src, "repro.entry")? else { assert false; return }
+    assert pd.code is .TraitImpl
+
+    let expl_src = "${hdr}pub fn entry() { Boxed<u64>.nope() }\n"
+    let .Some(xd) = check_first_diag(expl_src, "repro.entry")? else { assert false; return }
+    assert xd.code is .TraitImpl
+
+    let def_src = "${hdr}pub fn entry() { Defaulted.nope() }\n"
+    let .Some(dd) = check_first_diag(def_src, "repro.entry")? else { assert false; return }
+    assert dd.code is .TraitImpl
+
+    // Anonymous / self owner formats without a bogus qualifier and escapes keyword args[0].
+    let env = fx_env([], fx_sig([], .Test { params: [] }))
+    let anon = missing_type_member(env, blood.SlotPath { slots: [] }, "nope", .Whole)?
+    assert anon.diags.len() == 1
+    assert anon.diags[0].code is .UnboundName
+    assert !blood.resolve.unbound_means_local(anon.diags[0])
+    assert check_diag_word(anon.diags[0], 0) == "nope"
+    assert check_diag_word(anon.diags[0], 1) == "this type has no associated function `nope`"
+    let kw = missing_type_member(env, blood.SlotPath { slots: [] }, "match", .Whole)?
+    assert check_diag_word(kw.diags[0], 0) == "r#match"
+}
