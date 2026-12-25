@@ -377,9 +377,73 @@ priv fn accept_statement(mut s: Session, boundary: WriteBoundary) needs { std.sy
     fts_finish_statement(mut s.work.fts, true)
 }
 
+/// Whether `sql` is a `CREATE ... IF NOT EXISTS` or `DROP ... IF EXISTS` DDL
+/// statement that may resolve to `SchemaEdit.NoChange`.
+priv fn ddl_is_optional(sql: str) -> bool {
+    let b: [u8] = sql
+    let t = lex_at(b, 0)
+    let create = tok_is(b, t, "CREATE")
+    if !create && !tok_is(b, t, "DROP") { return false }
+    t = lex_at(b, tok_after(t))
+    if create && (tok_is(b, t, "UNIQUE") || tok_is(b, t, "VIRTUAL")) {
+        t = lex_at(b, tok_after(t))
+    }
+    if !tok_is(b, t, "TABLE") && !tok_is(b, t, "INDEX") &&
+        !tok_is(b, t, "VIEW") && !tok_is(b, t, "TRIGGER") {
+        return false
+    }
+    t = lex_at(b, tok_after(t))
+    if !tok_is(b, t, "IF") { return false }
+    if create {
+        t = lex_at(b, tok_after(t))
+        if !tok_is(b, t, "NOT") { return false }
+    }
+    tok_is(b, lex_at(b, tok_after(t)), "EXISTS")
+}
+
+/// Plan a DDL statement against the session's current catalog, loading object
+/// metadata on demand for read-only connections checking a VIEW or TRIGGER.
+priv fn plan_schema_edit(mut s: Session, sql: str) -> SchemaEdit
+    needs { std.sys.Fs }
+    fails { Error }
+{
+    let need_objects = match s.catalog {
+        .Some(cat) => {
+            let b: [u8] = sql
+            let t0 = lex_at(b, 0)
+            let t1 = lex_at(b, tok_after(t0))
+            cat.objects is .None && (tok_is(b, t1, "VIEW") || tok_is(b, t1, "TRIGGER"))
+        }
+        .None => fail Error.Corrupt,
+    }
+    let res = if need_objects {
+        let full = ss_writer_catalog_with_key(mut s.pager, s.hash_key)?
+        try schema_edit(full, s.layout, sql)
+    } else {
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        try schema_edit(cat, s.layout, sql)
+    }
+    match move res {
+        .Ok(edit) => move edit,
+        .Err(e) => {
+            if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }
+            fail e
+        }
+    }
+}
+
 /// A real change invalidates idle bindings even if rolled back later.
 /// An IF [NOT] EXISTS no-op changes neither the cookie nor the layout.
 priv fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { Error } {
+    let optional = ddl_is_optional(sql)
+    let planned: Option<SchemaEdit> = if optional {
+        fresh_catalog(mut s)?
+        let edit = plan_schema_edit(mut s, sql)?
+        if edit is .NoChange { return }
+        .Some(move edit)
+    } else {
+        .None
+    }
     require_writer(mut s)?
     // Refresh catalog and layout under the write lock before planning the edit so a DDL
     // that won the lock race is never overwritten; release_session_locks preserves pinned
@@ -390,16 +454,22 @@ priv fn change_schema(mut s: Session, sql: str) needs { std.sys.Fs } fails { Err
             release_session_locks(mut s)
         }
     }
-    fresh_catalog(mut s)?
-    prepare_names(mut s, sql)?
-    let .Some(cat) = s.catalog else { fail Error.Corrupt }
-    let edit = try { schema_edit(cat, s.layout, sql)? } catch {
-        e => { if e is .Constraint { s.pager.err_ext = EXT_CONSTRAINT_UNIQUE }; fail e }
+    let edit = if !auto_lock && optional {
+        // prepare_names is a no-op outside ALTER.
+        match move planned {
+            .Some(e) => move e,
+            .None => fail Error.Corrupt,
+        }
+    } else {
+        fresh_catalog(mut s)?
+        prepare_names(mut s, sql)?
+        plan_schema_edit(mut s, sql)?
     }
     run_schema_edit(mut s, edit)?
 }
 
 priv fn run_schema_edit(mut s: Session, edit: SchemaEdit) needs { std.sys.Fs } fails { Error } {
+    if edit is .NoChange { return }
     fts_flush(mut s)?
     stamp_sql_clock(mut s.pager)
     if edit is .Delta(delta) { execute_delta(mut s, delta.clone())?; return }

@@ -1,0 +1,325 @@
+/// No-op `IF [NOT] EXISTS` DDL locking and read-only parity tests.
+namespace bsqlite
+
+@derive(Copy)
+priv struct NoopHelper {}
+
+priv fn NoopHelper.int_val(mut db: Database, sql: str) -> i64 needs { std.sys.Fs } fails { Error } {
+    let result = db.query(sql)?
+    if result.cell(0, 0) is .Some && result.rows[0].vals[0] is .Int(n) { return n }
+    fail Error.Corrupt
+}
+
+priv fn NoopHelper.seed(path: str) needs { std.sys.Fs } fails { Error } {
+    let db = Database.open_writer(path, "/")?
+    defer close_database_with(move db, .Keep)
+    let _ = db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+    let _ = db.exec("CREATE TABLE t(n INTEGER PRIMARY KEY, v TEXT)")?
+    let _ = db.exec("CREATE INDEX idx_t ON t(v)")?
+    let _ = db.exec("CREATE VIEW v_t AS SELECT n FROM t")?
+    let _ = db.exec("CREATE TRIGGER trg_t AFTER INSERT ON t BEGIN SELECT 1; END")?
+    let _ = db.exec("CREATE VIRTUAL TABLE vt USING fts5(body)")?
+    let _ = db.exec("INSERT INTO t VALUES (1, 'a')")?
+}
+
+priv fn NoopHelper.finish(move st: Statement, mut db: Database) -> bool needs { std.sys.Fs } {
+    match Statement.finish(move st, mut db) {
+        .Closed => true,
+        .Failed(_) => false,
+        .WrongOwner(still_live) => { release_statement(move still_live); false },
+    }
+}
+
+priv fn NoopHelper.finish_err(move st: Statement, mut db: Database) -> Option<Error>
+    needs { std.sys.Fs }
+{
+    match Statement.finish(move st, mut db) {
+        .Closed => .None,
+        .Failed(e) => .Some(e),
+        .WrongOwner(still_live) => { release_statement(move still_live); .Some(.Usage) },
+    }
+}
+
+priv fn NoopHelper.step_ok(mut db: Database, sql: str) -> Result<StepResult, Error>
+    needs { std.sys.Fs }
+{
+    let st = match (try db.prepare(sql)) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(e),
+    }
+    let res = try st.step(mut db)
+    assert NoopHelper.finish(move st, mut db)
+    res
+}
+
+test "no-op DDL succeeds while another WAL writer holds the write lock" {
+    provide { std.sys.MemFs } {
+        NoopHelper.seed("/noop_wal")?
+        let writer = Database.open_writer("/noop_wal", "/")?
+        defer Database.close(move writer)
+        let peer = Database.open_writer("/noop_wal", "/")?
+        defer Database.close(move peer)
+
+        let sv0 = NoopHelper.int_val(mut peer, "PRAGMA schema_version")?
+        let ch0 = peer.changes()
+        let tc0 = peer.total_changes()
+
+        let _ = writer.exec("BEGIN IMMEDIATE")?
+        let _ = writer.exec("INSERT INTO t VALUES (2, 'b')")?
+
+        let noops: [str; 15] = [
+            "CREATE TABLE IF NOT EXISTS t(n INTEGER)",
+            "CREATE TABLE IF NOT EXISTS t(different INT)",
+            "CREATE TABLE IF NOT EXISTS main.T(n INT)",
+            "CREATE TABLE IF NOT EXISTS v_t(n INT)",
+            "CREATE INDEX IF NOT EXISTS idx_t ON t(v)",
+            "CREATE INDEX IF NOT EXISTS idx_t ON t(n)",
+            "CREATE INDEX IF NOT EXISTS IDX_T ON t(v)",
+            "CREATE VIEW IF NOT EXISTS v_t AS SELECT 2",
+            "CREATE TRIGGER IF NOT EXISTS trg_t AFTER INSERT ON t BEGIN SELECT 2; END",
+            "CREATE VIRTUAL TABLE IF NOT EXISTS vt USING fts5(body)",
+            "DROP TABLE IF EXISTS missing_t",
+            "DROP TABLE IF EXISTS idx_t",
+            "DROP INDEX IF EXISTS missing_i",
+            "DROP VIEW IF EXISTS missing_v",
+            "DROP TRIGGER IF EXISTS missing_tr",
+        ]
+        for sql in noops {
+            let _ = peer.exec(sql)?
+            assert NoopHelper.step_ok(mut peer, sql) is .Ok(.Done)
+        }
+
+        assert NoopHelper.int_val(mut peer, "PRAGMA schema_version")? == sv0
+        assert peer.changes() == ch0
+        assert peer.total_changes() == tc0
+
+        assert !peer.session.pager.read_lock_held
+        assert !peer.session.pager.tx_write_lock
+
+        let blocked: [str; 9] = [
+            "CREATE TABLE IF NOT EXISTS new_t(x INT)",
+            "CREATE INDEX IF NOT EXISTS new_i ON t(v)",
+            "CREATE VIEW IF NOT EXISTS new_v AS SELECT 1",
+            "CREATE TRIGGER IF NOT EXISTS new_tr AFTER INSERT ON t BEGIN SELECT 1; END",
+            "DROP TABLE IF EXISTS t",
+            "DROP INDEX IF EXISTS idx_t",
+            "DROP VIEW IF EXISTS v_t",
+            "DROP TRIGGER IF EXISTS trg_t",
+            "INSERT INTO t VALUES (3, 'c')",
+        ]
+        for sql in blocked {
+            assert (try peer.exec(sql)) is .Err(.Busy)
+        }
+        assert (try peer.exec("ALTER TABLE t ADD COLUMN extra INT")) is .Err(.Busy)
+        let st_blk = peer.prepare("CREATE TABLE IF NOT EXISTS new_t2(x INT)")?
+        let r_blk = try st_blk.step(mut peer)
+        let f_blk = NoopHelper.finish_err(move st_blk, mut peer)
+        assert r_blk is .Err(.Busy)
+        assert f_blk is .Some(.Busy)
+        assert !peer.session.pager.read_lock_held
+        assert !peer.session.pager.tx_write_lock
+
+        assert (try peer.exec("CREATE TABLE IF NOT EXISTS idx_t(n INT)")) is .Err(.Constraint)
+        assert (try peer.exec("CREATE INDEX IF NOT EXISTS t ON t(v)")) is .Err(.Constraint)
+        assert (try peer.exec("CREATE INDEX IF NOT EXISTS idx_t ON missing_tbl(x)"))
+            is .Err(.NotFound)
+        assert (try peer.exec("CREATE INDEX IF NOT EXISTS new_i ON missing_tbl(x)"))
+            is .Err(.NotFound)
+        assert (try peer.exec("DROP TABLE IF EXISTS v_t")) is .Err(.Sql)
+        assert (try peer.exec("CREATE TABLE IF NOT EXISTS t(bad !!!")) is .Err(.Sql)
+
+        let _ = writer.exec("ROLLBACK")?
+    }
+}
+
+test "no-op DDL inside a deferred transaction does not acquire the WAL write lock" {
+    provide { std.sys.MemFs } {
+        NoopHelper.seed("/noop_tx")?
+        let writer = Database.open_writer("/noop_tx", "/")?
+        defer Database.close(move writer)
+        let peer = Database.open_writer("/noop_tx", "/")?
+        defer Database.close(move peer)
+
+        let _ = writer.exec("BEGIN IMMEDIATE")?
+
+        let _ = peer.exec("BEGIN")?
+        let _ = peer.exec("CREATE TABLE IF NOT EXISTS t(n INT)")?
+        let _ = peer.exec("DROP TABLE IF EXISTS missing_t")?
+        let _ = peer.exec("COMMIT")?
+
+        let _ = peer.exec("BEGIN")?
+        assert NoopHelper.int_val(mut peer, "SELECT count(*) FROM t")? == 1
+        let _ = peer.exec("CREATE TABLE IF NOT EXISTS t(n INT)")?
+        let _ = peer.exec("CREATE INDEX IF NOT EXISTS idx_t ON t(v)")?
+        let _ = peer.exec("DROP TABLE IF EXISTS missing_t")?
+        assert NoopHelper.step_ok(mut peer, "CREATE TABLE IF NOT EXISTS t(n INT)") is .Ok(.Done)
+        assert (try peer.exec("CREATE TABLE IF NOT EXISTS new_t(x INT)")) is .Err(.Busy)
+        let st_tx = peer.prepare("CREATE TABLE IF NOT EXISTS new_t3(x INT)")?
+        let r_tx = try st_tx.step(mut peer)
+        let f_tx = NoopHelper.finish_err(move st_tx, mut peer)
+        assert r_tx is .Err(.Busy)
+        assert f_tx is .Some(.Busy)
+        let _ = peer.exec("COMMIT")?
+
+        let _ = writer.exec("ROLLBACK")?
+
+        // Snapshot isolation inside an open deferred transaction after a peer drop.
+        let _ = writer.exec("CREATE TABLE t2(x INT)")?
+        let _ = peer.exec("BEGIN")?
+        assert NoopHelper.int_val(mut peer, "SELECT count(*) FROM t2")? == 0
+        let _ = writer.exec("DROP TABLE t2")?
+        let _ = writer.exec("BEGIN IMMEDIATE")?
+        let _ = peer.exec("CREATE TABLE IF NOT EXISTS t2(x INT)")?
+        assert (try peer.exec("DROP TABLE IF EXISTS t2")) is .Err(.Busy)
+        let _ = peer.exec("COMMIT")?
+        let _ = writer.exec("ROLLBACK")?
+    }
+}
+
+test "no-op DDL refreshes stale schema before skipping the WAL write lock" {
+    provide { std.sys.MemFs } {
+        NoopHelper.seed("/noop_stale")?
+        let writer = Database.open_writer("/noop_stale", "/")?
+        defer Database.close(move writer)
+        let peer = Database.open_writer("/noop_stale", "/")?
+        defer Database.close(move peer)
+
+        assert NoopHelper.int_val(mut peer, "SELECT count(*) FROM t")? == 1
+
+        let _ = writer.exec("DROP INDEX idx_t")?
+        let _ = writer.exec("BEGIN IMMEDIATE")?
+        assert (try peer.exec("CREATE INDEX IF NOT EXISTS idx_t ON t(v)")) is .Err(.Busy)
+        let _ = peer.exec("CREATE TABLE IF NOT EXISTS t(n INT)")?
+        let _ = peer.exec("DROP INDEX IF EXISTS idx_t")?
+        let _ = writer.exec("ROLLBACK")?
+
+        // Uncommitted DDL by another writer is invisible to the peer snapshot.
+        let _ = writer.exec("BEGIN IMMEDIATE")?
+        let _ = writer.exec("CREATE TABLE t3(x INT)")?
+        assert (try peer.exec("CREATE TABLE IF NOT EXISTS t3(x INT)")) is .Err(.Busy)
+        let _ = peer.exec("DROP TABLE IF EXISTS t3")?
+        let _ = writer.exec("ROLLBACK")?
+    }
+}
+
+test "prepared DDL statements rebind before locking when cached across schema changes" {
+    provide { std.sys.MemFs } {
+        NoopHelper.seed("/noop_prep")?
+        let writer = Database.open_writer("/noop_prep", "/")?
+        defer Database.close(move writer)
+        let peer = Database.open_writer("/noop_prep", "/")?
+        defer Database.close(move peer)
+
+        // Cached statement: created on first step, re-stepped as no-op under lock.
+        let st_cached = peer.prepare("CREATE TABLE IF NOT EXISTS c1(x INT)")?
+        let r1 = try st_cached.step(mut peer)
+        let rst1 = try st_cached.reset(mut peer)
+        let lk1 = try writer.exec("BEGIN IMMEDIATE")
+        let r2 = try st_cached.step(mut peer)
+        assert NoopHelper.finish(move st_cached, mut peer)
+        assert r1 is .Ok(.Done)
+        assert rst1 is .Ok
+        assert lk1 is .Ok
+        assert r2 is .Ok(.Done)
+        let _ = writer.exec("ROLLBACK")?
+
+        // Prepared while missing; peer creates it and takes the lock before step.
+        let st_missing = peer.prepare("CREATE TABLE IF NOT EXISTS c2(x INT)")?
+        let mk2 = try writer.exec("CREATE TABLE c2(x INT)")
+        let lk2 = try writer.exec("BEGIN IMMEDIATE")
+        let r3 = try st_missing.step(mut peer)
+        assert NoopHelper.finish(move st_missing, mut peer)
+        assert mk2 is .Ok
+        assert lk2 is .Ok
+        assert r3 is .Ok(.Done)
+        let _ = writer.exec("ROLLBACK")?
+
+        // Prepared while present; peer drops it and takes the lock before step.
+        let st_present = peer.prepare("CREATE TABLE IF NOT EXISTS c2(x INT)")?
+        let dr3 = try writer.exec("DROP TABLE c2")
+        let lk3 = try writer.exec("BEGIN IMMEDIATE")
+        let r4 = try st_present.step(mut peer)
+        let f4 = NoopHelper.finish_err(move st_present, mut peer)
+        assert dr3 is .Ok
+        assert lk3 is .Ok
+        assert r4 is .Err(.Busy)
+        assert f4 is .Some(.Busy)
+        assert !peer.session.pager.read_lock_held
+        assert !peer.session.pager.tx_write_lock
+        let _ = writer.exec("ROLLBACK")?
+        // Confirm no stale read-mark blocks WAL truncation after deferred/failed steps.
+        assert NoopHelper.int_val(mut writer, "PRAGMA wal_checkpoint(TRUNCATE)")? == 0
+    }
+}
+
+test "no-op DDL succeeds on a read-only database while real DDL fails readonly" {
+    provide { std.sys.MemFs } {
+        NoopHelper.seed("/noop_ro")?
+        let writer = Database.open_writer("/noop_ro", "/")?
+        defer Database.close(move writer)
+        let reader = Database.open("/noop_ro")?
+        defer Database.close(move reader)
+
+        let trig_sql = "CREATE TRIGGER IF NOT EXISTS trg_t AFTER INSERT ON t BEGIN SELECT 1; END"
+        let _ = writer.exec("BEGIN IMMEDIATE")?
+        let _ = reader.exec("CREATE TABLE IF NOT EXISTS t(n INT)")?
+        let _ = reader.exec("CREATE INDEX IF NOT EXISTS idx_t ON t(v)")?
+        let _ = reader.exec("CREATE VIEW IF NOT EXISTS v_t AS SELECT 2")?
+        let _ = reader.exec(trig_sql)?
+        let _ = reader.exec("DROP TABLE IF EXISTS missing_t")?
+        let _ = reader.exec("DROP INDEX IF EXISTS missing_i")?
+        let _ = reader.exec("DROP VIEW IF EXISTS missing_v")?
+        let _ = reader.exec("DROP TRIGGER IF EXISTS missing_tr")?
+        let _ = reader.exec("CREATE TABLE IF NOT EXISTS v_t(n INT)")?
+        let _ = reader.exec("CREATE VIRTUAL TABLE IF NOT EXISTS vt USING fts5(body)")?
+        assert NoopHelper.step_ok(mut reader, "CREATE TABLE IF NOT EXISTS t(n INT)") is .Ok(.Done)
+        assert NoopHelper.step_ok(mut reader, "CREATE VIEW IF NOT EXISTS v_t AS SELECT 2")
+            is .Ok(.Done)
+        assert NoopHelper.step_ok(mut reader, trig_sql) is .Ok(.Done)
+        assert !reader.session.pager.read_lock_held
+
+        assert (try reader.exec("CREATE TABLE IF NOT EXISTS new_t(x INT)")) is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        assert (try reader.exec("DROP TABLE IF EXISTS t")) is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        assert (try reader.exec("CREATE INDEX IF NOT EXISTS new_i ON t(v)")) is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        assert (try reader.exec("CREATE UNIQUE INDEX IF NOT EXISTS ui ON t(n)"))
+            is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        assert (try reader.exec("CREATE VIEW IF NOT EXISTS new_v AS SELECT 1"))
+            is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        assert (try reader.exec("DROP VIEW IF EXISTS v_t")) is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        let new_trig = "CREATE TRIGGER IF NOT EXISTS new_tr AFTER INSERT ON t BEGIN SELECT 1; END"
+        assert (try reader.exec(new_trig)) is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        assert (try reader.exec("DROP TRIGGER IF EXISTS trg_t")) is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        assert (try reader.exec("ALTER TABLE t ADD COLUMN z INT")) is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        assert (try reader.exec("CREATE TABLE t(n INT)")) is .Err(.Transaction)
+        assert reader.session.pager.err_primary == ABI_READONLY
+        assert (try reader.exec("DROP TABLE IF EXISTS v_t")) is .Err(.Sql)
+        assert (try reader.exec("CREATE TABLE IF NOT EXISTS t(bad !!!")) is .Err(.Sql)
+        let _ = writer.exec("ROLLBACK")?
+
+        let _ = writer.exec("CREATE TABLE drop_me(x INT)")?
+        let st_ro = reader.prepare("CREATE TABLE IF NOT EXISTS drop_me(x INT)")?
+        let s1 = try st_ro.step(mut reader)
+        let rst = try st_ro.reset(mut reader)
+        let dr = try writer.exec("DROP TABLE drop_me")
+        let s2 = try st_ro.step(mut reader)
+        let primary = reader.session.pager.err_primary
+        let f2 = NoopHelper.finish_err(move st_ro, mut reader)
+        assert s1 is .Ok(.Done)
+        assert rst is .Ok
+        assert dr is .Ok
+        assert s2 is .Err(.Transaction)
+        assert f2 is .Some(.Transaction)
+        assert primary == ABI_READONLY
+        assert !reader.session.pager.read_lock_held
+        assert NoopHelper.int_val(mut writer, "PRAGMA wal_checkpoint(TRUNCATE)")? == 0
+    }
+}
