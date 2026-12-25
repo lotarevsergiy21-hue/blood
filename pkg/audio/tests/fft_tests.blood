@@ -244,3 +244,242 @@ test "core.fft: entry points perform zero heap allocations" {
     let plan = fft_plan_new(16)
     exercise_fft_zero_alloc(mut re, mut im, plan)
 }
+
+priv fn reference_fft_radix2(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) {
+    if n <= 1 || !fft_radix2_shape_ok(n, re.len(), im.len()) { return }
+    let j: u64 = 0
+    for i in 1..n {
+        j = fft_next_bitrev(j, n)
+        if i < j {
+            let tr = re[i]
+            re[i] = re[j]
+            re[j] = tr
+            let ti = im[i]
+            im[i] = im[j]
+            im[j] = ti
+        }
+    }
+    let len: u64 = 2
+    while len <= n {
+        let half = len >> 1
+        let step_u = 1.0 / len.to_f32()
+        for k in 0..half {
+            let (wr, wi) = fft_twiddle(k, step_u)
+            let base: u64 = 0
+            while base < n {
+                let i0 = base + k
+                let i1 = i0 + half
+                let (nr0, nm0, nr1, nm1) = fft_butterfly(re[i0], im[i0], re[i1], im[i1], wr, wi)
+                re[i0] = nr0
+                im[i0] = nm0
+                re[i1] = nr1
+                im[i1] = nm1
+                base += len
+            }
+        }
+        len = len << 1
+    }
+}
+
+priv fn fill_fft_fixture(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) {
+    let state: u64 = 0x9e3779b97f4a7c15
+    for i in 0..n {
+        state = state.wrapping_add(0x9e3779b97f4a7c15)
+        let z = state
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb)
+        z = z ^ (z >> 31)
+        re[i] = (((z & 0xffff).to_f32() / 32768.0) - 1.0) * 0.5
+        im[i] = ((((z >> 16) & 0xffff).to_f32() / 32768.0) - 1.0) * 0.5
+    }
+}
+
+test "core.fft: tiled SIMD FFT matches scalar reference" {
+    let sizes: [u64; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 1024, 4096]
+    for n in sizes {
+        let pad = n + 3
+        let re_got: Vec<f32> = Vec.filled(pad, -7.25)
+        let im_got: Vec<f32> = Vec.filled(pad, 9.5)
+        fill_fft_fixture(mut re_got, mut im_got, n)
+        let re_ref = re_got.clone()
+        let im_ref = im_got.clone()
+        fft_radix2_inplace(mut re_got, mut im_got, n)
+        reference_fft_radix2(mut re_ref, mut im_ref, n)
+        for i in 0..pad {
+            assert std.f32.to_bits(re_got[i]) == std.f32.to_bits(re_ref[i])
+            assert std.f32.to_bits(im_got[i]) == std.f32.to_bits(im_ref[i])
+        }
+    }
+    let plan_sizes: [u64; 4] = [64, 256, 4096, 16384]
+    for n in plan_sizes {
+        let re_got: Vec<f32> = Vec.filled(n, 0.0)
+        let im_got: Vec<f32> = Vec.filled(n, 0.0)
+        fill_fft_fixture(mut re_got, mut im_got, n)
+        let re_plan = re_got.clone()
+        let im_plan = im_got.clone()
+        let plan = fft_plan_new(n)
+        fft_radix2_inplace(mut re_got, mut im_got, n)
+        fft_plan_forward(plan, mut re_plan, mut im_plan)
+        for i in 0..n {
+            assert (re_got[i] - re_plan[i]).abs() < 1.0e-4
+            assert (im_got[i] - im_plan[i]).abs() < 1.0e-4
+        }
+    }
+}
+
+test "core.fft: radix-2 FFT matches f64 DFT and round-trips through 262144 points" {
+    let tau: f64 = 6.28318530717958647692
+    let dft_sizes: [u64; 9] = [1, 2, 4, 8, 16, 32, 64, 128, 256]
+    for n in dft_sizes {
+        let re: Vec<f32> = Vec.filled(n, 0.0)
+        let im: Vec<f32> = Vec.filled(n, 0.0)
+        fill_fft_fixture(mut re, mut im, n)
+        let in_re = re.clone()
+        let in_im = im.clone()
+        fft_radix2_inplace(mut re, mut im, n)
+        let inv_n = 1.0 / n.to_f64()
+        for k in 0..n {
+            let sr: f64 = 0.0
+            let si: f64 = 0.0
+            for m in 0..n {
+                let (sn, cs) = std.f64.sin_cos(-tau * (k * m).to_f64() * inv_n)
+                let xr = in_re[m].to_f64()
+                let xi = in_im[m].to_f64()
+                sr = sr + xr * cs - xi * sn
+                si = si + xr * sn + xi * cs
+            }
+            assert (re[k].to_f64() - sr).abs() < 1.0e-5
+            assert (im[k].to_f64() - si).abs() < 1.0e-5
+        }
+    }
+    let bits: u64 = 0
+    while bits <= 18 {
+        let n: u64 = 1u64 << bits
+        let re: Vec<f32> = Vec.filled(n, 0.0)
+        let im: Vec<f32> = Vec.filled(n, 0.0)
+        fill_fft_fixture(mut re, mut im, n)
+        let orig_re = re.clone()
+        let orig_im = im.clone()
+        fft_radix2_inplace(mut re, mut im, n)
+        ifft_radix2_inplace(mut re, mut im, n)
+        for i in 0..n {
+            assert (re[i] - orig_re[i]).abs() < 5.0e-6
+            assert (im[i] - orig_im[i]).abs() < 5.0e-6
+        }
+        bits += 1
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn exercise_large_fft_zero_alloc(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) {
+    fft_radix2_inplace(mut re, mut im, n)
+    ifft_radix2_inplace(mut re, mut im, n)
+}
+
+priv fn assert_f32_matches_ref(got: f32, want: f32) needs { std.r#test.Asserts } {
+    if std.f32.is_nan(want) {
+        assert std.f32.is_nan(got)
+    } else {
+        assert std.f32.to_bits(got) == std.f32.to_bits(want)
+    }
+}
+
+priv fn check_special_case(mut re: Vec<f32>, mut im: Vec<f32>, n: u64) -> u64
+    needs { std.r#test.Asserts }
+{
+    let re_ref = re.clone()
+    let im_ref = im.clone()
+    fft_radix2_inplace(mut re, mut im, n)
+    reference_fft_radix2(mut re_ref, mut im_ref, n)
+    let non_nan: u64 = 0
+    for i in 0..n {
+        assert_f32_matches_ref(re[i], re_ref[i])
+        assert_f32_matches_ref(im[i], im_ref[i])
+        if !std.f32.is_nan(re_ref[i]) { non_nan += 1 }
+        if !std.f32.is_nan(im_ref[i]) { non_nan += 1 }
+    }
+    non_nan
+}
+
+test "core.fft: tiled SIMD FFT matches reference on special values and asymmetric lengths" {
+    let re_zero: Vec<f32> = [1.5, -2.5]
+    let im_zero: Vec<f32> = [-0.0, 3.25]
+    fft_radix2_inplace(mut re_zero, mut im_zero, 0)
+    assert std.f32.to_bits(re_zero[0]) == std.f32.to_bits(1.5)
+    assert std.f32.to_bits(re_zero[1]) == std.f32.to_bits(-2.5)
+    assert std.f32.to_bits(im_zero[0]) == std.f32.to_bits(-0.0)
+    assert std.f32.to_bits(im_zero[1]) == std.f32.to_bits(3.25)
+
+    let re_asym: Vec<f32> = Vec.filled(67, 4.25)
+    let im_asym: Vec<f32> = Vec.filled(71, -8.5)
+    fill_fft_fixture(mut re_asym, mut im_asym, 64)
+    let re_asym_ref = re_asym.clone()
+    let im_asym_ref = im_asym.clone()
+    fft_radix2_inplace(mut re_asym, mut im_asym, 64)
+    reference_fft_radix2(mut re_asym_ref, mut im_asym_ref, 64)
+    for i in 0..67 { assert std.f32.to_bits(re_asym[i]) == std.f32.to_bits(re_asym_ref[i]) }
+    for i in 0..71 { assert std.f32.to_bits(im_asym[i]) == std.f32.to_bits(im_asym_ref[i]) }
+
+    let re_ok: Vec<f32> = Vec.filled(64, 1.25)
+    let im_short: Vec<f32> = Vec.filled(63, -2.75)
+    fft_radix2_inplace(mut re_ok, mut im_short, 64)
+    for i in 0..64 { assert std.f32.to_bits(re_ok[i]) == std.f32.to_bits(1.25) }
+    for i in 0..63 { assert std.f32.to_bits(im_short[i]) == std.f32.to_bits(-2.75) }
+
+    let re_short: Vec<f32> = Vec.filled(63, 2.5)
+    let im_ok: Vec<f32> = Vec.filled(64, -1.75)
+    fft_radix2_inplace(mut re_short, mut im_ok, 64)
+    for i in 0..63 { assert std.f32.to_bits(re_short[i]) == std.f32.to_bits(2.5) }
+    for i in 0..64 { assert std.f32.to_bits(im_ok[i]) == std.f32.to_bits(-1.75) }
+
+    let pos_inf: f32 = std.f32.from_bits(0x7f800000)
+    let neg_inf: f32 = std.f32.from_bits(0xff800000)
+    let quiet_nan: f32 = std.f32.from_bits(0x7fc00000)
+    let subnormal: f32 = std.f32.from_bits(1)
+    let sizes: [u64; 2] = [64, 256]
+    for n in sizes {
+        let re_s: Vec<f32> = Vec.filled(n, -0.0)
+        let im_s: Vec<f32> = Vec.filled(n, 0.0)
+        re_s[1] = subnormal
+        im_s[2] = -subnormal
+        re_s[n - 1] = 0.0
+        assert check_special_case(mut re_s, mut im_s, n) == n * 2
+
+        let re_p0: Vec<f32> = Vec.filled(n, 0.0)
+        let im_p0: Vec<f32> = Vec.filled(n, 0.0)
+        re_p0[0] = pos_inf
+        assert check_special_case(mut re_p0, mut im_p0, n) == n * 2
+
+        let re_p1: Vec<f32> = Vec.filled(n, 0.0)
+        let im_p1: Vec<f32> = Vec.filled(n, 0.0)
+        fill_fft_fixture(mut re_p1, mut im_p1, n)
+        re_p1[1] = pos_inf
+        assert check_special_case(mut re_p1, mut im_p1, n) > 0
+
+        let re_n1: Vec<f32> = Vec.filled(n, 0.0)
+        let im_n1: Vec<f32> = Vec.filled(n, 0.0)
+        fill_fft_fixture(mut re_n1, mut im_n1, n)
+        im_n1[1] = neg_inf
+        assert check_special_case(mut re_n1, mut im_n1, n) > 0
+
+        let re_q: Vec<f32> = Vec.filled(n, 0.0)
+        let im_q: Vec<f32> = Vec.filled(n, 0.0)
+        fill_fft_fixture(mut re_q, mut im_q, n)
+        re_q[33] = quiet_nan
+        assert check_special_case(mut re_q, mut im_q, n) == 0
+    }
+}
+
+test "core.fft: large tiled FFT performs zero heap allocations" {
+    let sizes: [u64; 2] = [64, 4096]
+    for n in sizes {
+        let re: Vec<f32> = Vec.filled(n, 0.0)
+        let im: Vec<f32> = Vec.filled(n, 0.0)
+        fill_fft_fixture(mut re, mut im, n)
+        let orig_re = re[0]
+        let orig_im = im[0]
+        exercise_large_fft_zero_alloc(mut re, mut im, n)
+        assert (re[0] - orig_re).abs() < 1.0e-4
+        assert (im[0] - orig_im).abs() < 1.0e-4
+    }
+}
