@@ -1,0 +1,227 @@
+/// Regression tests for SHA-256 (64-hex) Git commit IDs in lock validation, `pkg_git`, and CLI.
+namespace blood.drive
+
+priv const SHA256_TEST_HASH: str =
+    "blake3:7f83b1657ff1fc53b92dc18148a1d65dfc2d4b1fa3d677284addd200126d9069"
+
+priv fn sha256_init_repo(
+    repo: str,
+    name: str,
+    body: str,
+) -> str needs { std.os.Libc } fails { PkgFault, std.sys.IoError } {
+    git_cache_make_dir(repo)?
+    let manifest = "Package { name: \"$name\", version: \"0.1.0\", caps: [] }\n"
+    git_cache_write_file("$repo/package.blood", manifest)?
+    git_cache_write_file("$repo/main.blood", body)?
+    let _ = git_cache_git([
+        "init", "-q", "-b", "main", "--object-format=sha256", "--", repo.clone(),
+    ])?
+    let _ = git_cache_git(["-C", repo.clone(), "add", "--", "."])?
+    let _ = git_cache_git([
+        "-C", repo.clone(),
+        "-c", "user.name=fixture",
+        "-c", "user.email=fixture@example.test",
+        "-c", "commit.gpgsign=false",
+        "commit", "-q", "-m", "initial",
+    ])?
+    let _ = git_cache_git(["-C", repo.clone(), "-c", "tag.gpgsign=false", "tag", "v1.0.0"])?
+    git_cache_git(["-C", repo.clone(), "rev-parse", "HEAD"])?
+}
+
+test "pkg_commit_sha_ok accepts 40-hex SHA-1 and 64-hex SHA-256 and rejects invalid shapes" {
+    let sha1 = "a".repeat(40)
+    let sha256 = "0123456789abcdef".repeat(4)
+    assert blood.drive_core.pkg_commit_sha_ok(sha1)
+    assert blood.drive_core.pkg_commit_sha_ok(sha256)
+    assert pkg_git_is_commit_sha(sha1)
+    assert pkg_git_is_commit_sha(sha256)
+
+    for bad in [
+        "",
+        "a".repeat(39),
+        "a".repeat(41),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(40),
+        "A".repeat(64),
+        "${"a".repeat(63)}g",
+    ] {
+        assert !blood.drive_core.pkg_commit_sha_ok(bad)
+        assert !pkg_git_is_commit_sha(bad)
+    }
+
+    let lock_src = """
+        Lock {
+            deps: [
+                LockedDep {
+                    name: "mylib"
+                    url: "https://example.test/mylib"
+                    commit: "$sha256"
+                    hash: "$SHA256_TEST_HASH"
+                }
+            ]
+        }
+        """
+    let parsed = blood.drive_core.parse_package_lock(lock_src)?
+    assert parsed.deps.len() == 1
+    assert parsed.deps[0].commit == sha256
+    assert parsed.deps[0].rev == sha256
+    let rendered = blood.drive_core.render_package_lock(parsed)
+    assert rendered.contains("commit: \"$sha256\"")
+
+    let pkg = blood.drive_core.PackageManifest {
+        name: "app",
+        deps: [blood.drive_core.DepSpec {
+            name: "mylib",
+            source: .Git { url: "https://example.test/mylib", rev: sha256.clone() },
+        }],
+    }
+    blood.drive_core.validate_locked_deps(pkg, parsed)?
+
+    let bad_commit = "a".repeat(63)
+    let bad_src = """
+        Lock {
+            deps: [
+                LockedDep {
+                    name: "mylib"
+                    rev: "v1"
+                    commit: "$bad_commit"
+                    hash: "$SHA256_TEST_HASH"
+                }
+            ]
+        }
+        """
+    let bad_want = try {
+        let _ = blood.drive_core.parse_package_lock(bad_src)?
+        ""
+    } catch {
+        blood.drive_core.ManifestError.WrongShape { want, .. } => want
+        _ => ?
+    }
+    assert bad_want.contains("40 or 64")
+
+    let export_err = try {
+        pkg_git_validate_export_args("/tmp/mirror.git", bad_commit, "/tmp/out")?
+        ""
+    } catch {
+        PkgFault { why } => why
+    }
+    assert export_err.contains("40 or 64 lowercase hex chars")
+}
+
+test "pkg_git parses SHA-256 ls-remote output and missing blob OIDs" {
+    let sha1 = "1".repeat(40)
+    let sha256 = "f".repeat(64)
+    let ls_out = "$sha256\trefs/heads/main\n"
+    let want: Option<(str, str)> = .Some(("refs/heads/main", sha256.clone()))
+    assert pkg_git_parse_ls_remote(ls_out, "refs/heads/main") == want
+    assert pkg_git_parse_ls_remote(ls_out, "main") == want
+
+    let raw = "?$sha1\n?$sha256\n?$sha256\n?${"e".repeat(63)}\n?${"e".repeat(65)}\nplain\n"
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    pkg_git_collect_missing_oids(raw, mut seen, mut out)
+    assert out.len() == 2
+    assert out[0] == sha1
+    assert out[1] == sha256
+
+    let req = PkgAddRequest { spec: "github:owner/repo@$sha256" }
+    let gh = pkg_normalize_add_spec(req, false, [], "app")?
+    let got_rev = match gh.source {
+        .Git { rev, tag, .. } => if tag == "" { rev } else { "" }
+        _ => ""
+    }
+    assert got_rev == sha256
+}
+
+test "blood pkg add resolves, locks, and exports a SHA-256 Git repository by branch and rev" {
+    provide { std.os.Libc, std.sys.SystemFs } {
+        let root = std.os.temp_dir(blood.drive_core.host_temp_dir(), "pkg-sha256")?
+        defer { pf_cleanup(root) }
+        let cache = "$root/cache"
+        let old_cache = provide { std.sys.SystemEnv } {
+            std.sys.Env.var("BLOOD_PKG_CACHE")
+        } ?? ""
+        let old_local = provide { std.sys.SystemEnv } {
+            std.sys.Env.var("BLOOD_PKG_ALLOW_LOCAL")
+        } ?? ""
+        let old_git = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_GIT") } ?? ""
+        blood.drive_core.host_setenv("BLOOD_PKG_CACHE", cache)
+        blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", "1")
+        blood.drive_core.host_setenv("BLOOD_GIT", "")
+        defer {
+            blood.drive_core.host_setenv("BLOOD_PKG_CACHE", old_cache)
+            blood.drive_core.host_setenv("BLOOD_PKG_ALLOW_LOCAL", old_local)
+            blood.drive_core.host_setenv("BLOOD_GIT", old_git)
+        }
+
+        let repo = "$root/mylib"
+        let src = "namespace mylib\npub fn val() -> u64 { 7 }\n"
+        let head_sha = sha256_init_repo(repo, "mylib", src)?
+        assert head_sha.len() == 64
+        let url = "file://$repo"
+
+        let mirror = pkg_git_ensure_mirror(cache, url, false, .Allow)?
+        assert pkg_git_resolve_rev(cache, url, "refs/heads/main", false, .Allow)? == head_sha
+        assert pkg_git_resolve_rev(cache, url, "v1.0.0", false, .Allow)? == head_sha
+        assert pkg_git_resolve_rev(cache, url, head_sha, false, .Allow)? == head_sha
+        assert pkg_git_resolve_rev(cache, url, "refs/heads/main", true, .Deny)? == head_sha
+        assert pkg_git_resolve_rev(cache, url, head_sha, true, .Deny)? == head_sha
+
+        // Abbreviated 40-hex prefix of a SHA-256 commit must be rejected, not expanded.
+        let abbrev = head_sha[0..40].clone()
+        assert (try pkg_git_resolve_rev(cache, url, abbrev, true, .Deny)) is .Err
+        assert (try pkg_git_resolve_rev(cache, url, abbrev, false, .Allow)) is .Err
+        assert (try pkg_git_export_tree_with(mirror, abbrev, "", "$root/bad-out", true, .Deny))
+            is .Err
+
+        let exported = "$root/out"
+        pkg_git_export_tree_with(mirror, head_sha, "", exported, true, .Deny)?
+        assert git_cache_read_file("$exported/main.blood")? == src
+
+        let app_branch = "$root/app-branch"
+        git_cache_make_dir(app_branch)?
+        pf_write("$app_branch/package.blood", "Package { name: \"app\" }\n")
+        let req_branch = PkgAddRequest {
+            spec: url.clone(),
+            name: .Some("mylib"),
+            branch: .Some("main"),
+        }
+        let add_branch = exec_pkg_from_with_opts(
+            app_branch,
+            .Add { req: req_branch },
+            false,
+            false,
+            .Compact,
+        )
+        assert add_branch.code == 0
+        assert add_branch.text.contains("added mylib")
+        let raw_lock_b = git_cache_read_file("$app_branch/package.lock")?
+        let lock_branch = blood.drive_core.parse_package_lock(raw_lock_b)?
+        assert lock_branch.deps.len() == 1
+        assert lock_branch.deps[0].commit == head_sha
+        assert lock_branch.deps[0].rev == head_sha
+
+        let app_rev = "$root/app-rev"
+        git_cache_make_dir(app_rev)?
+        pf_write("$app_rev/package.blood", "Package { name: \"app\" }\n")
+        let req_rev = PkgAddRequest {
+            spec: url,
+            name: .Some("mylib"),
+            rev: .Some(head_sha.clone()),
+        }
+        let add_rev = exec_pkg_from_with_opts(
+            app_rev,
+            .Add { req: req_rev },
+            false,
+            false,
+            .Compact,
+        )
+        assert add_rev.code == 0
+        assert add_rev.text.contains("added mylib")
+        let raw_lock_r = git_cache_read_file("$app_rev/package.lock")?
+        let lock_rev = blood.drive_core.parse_package_lock(raw_lock_r)?
+        assert lock_rev.deps.len() == 1
+        assert lock_rev.deps[0].commit == head_sha
+    }
+}

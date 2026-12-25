@@ -416,22 +416,25 @@ priv fn pkg_git_resolve_rev(cache: str, url: str, rev: str, offline: bool, local
     provide { std.sys.SystemFs } {
         if offline {
             match pkg_git_lookup_mirror_shared(cache, url, PkgGitMirrorQuery.Ref(rev.clone()))? {
-                .Hit(sha) => return sha
+                .Hit(sha) => {
+                    // Reject abbreviated OIDs (e.g. a 40-hex prefix of a SHA-256 commit).
+                    if !pkg_git_is_commit_sha(rev) || sha == rev { return sha }
+                    fail PkgFault { why: "Git revision '$rev' for $url is unavailable offline" }
+                }
                 .Absent => fail PkgFault { why: "Git revision '$rev' for $url is unavailable offline (mirror absent)" }
                 .Miss => fail PkgFault { why: "Git revision '$rev' for $url is unavailable offline" }
             }
         }
         if pkg_git_is_commit_sha(rev) {
-            if pkg_git_lookup_mirror_shared(cache, url, PkgGitMirrorQuery.Commit(rev.clone()))? is .Hit(sha) {
-                return sha
-            }
+            let hit = pkg_git_lookup_mirror_shared(cache, url, .Commit(rev.clone()))?
+            if hit is .Hit(sha) && sha == rev { return sha }
         }
         pkg_git_ensure_root(cache, git_root, true)?
         let lock_fd = pkg_git_lock_acquire(pkg_git_mirror_lock(cache, url))?
         defer pkg_git_lock_release(move lock_fd)
         pkg_git_clone_mirror_locked(git_root, mirror, url, proto)?
         if pkg_git_is_commit_sha(rev) {
-            if pkg_git_local_commit(mirror, rev) is .Some(sha) { return sha }
+            if pkg_git_local_commit(mirror, rev) is .Some(sha) && sha == rev { return sha }
             pkg_git_verify_origin(mirror, url)?
             if proto is PkgGitProto.Https { pkg_git_check_no_redirect_override(mirror, url)? }
             let _ = pkg_cache_git(["--git-dir", mirror.clone(), "fetch", "--no-tags", "--refmap=", "--", "origin", rev.clone()], proto)?
