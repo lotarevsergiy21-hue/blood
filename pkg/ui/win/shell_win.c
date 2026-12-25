@@ -1984,6 +1984,7 @@ static bool init_windowed_surface(WinShell *s) {
                     .kind = UI_WIN_SURFACE_DCOMP,
                     .hwnd = hwnd,
                     .prefer_warp = s->prefer_warp,
+                    .theme_light = s->theme_light,
                 };
                 UiGpu *gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
                 if (gpu) {
@@ -2017,6 +2018,7 @@ static bool init_windowed_surface(WinShell *s) {
                 .kind = UI_WIN_SURFACE_HWND,
                 .hwnd = hwnd,
                 .prefer_warp = s->prefer_warp,
+                .theme_light = s->theme_light,
             };
             UiGpu *gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
             if (gpu) {
@@ -2351,6 +2353,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             .kind = UI_WIN_SURFACE_HEADLESS,
             .hwnd = NULL,
             .prefer_warp = s->prefer_warp,
+            .theme_light = s->theme_light,
         };
         s->gpu = ui_gpu_create(&surf, s->w_pt, s->h_pt, effective_scale(s));
         ok = (s->gpu != NULL);
@@ -2374,6 +2377,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         destroy_shell(s, false);
         return 0uLL;
     }
+    // Forward initial theme for hooks/callers observing ui_gpu_set_theme.
+    ui_gpu_set_theme(s->gpu, s->theme_light);
 
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
     if (handle == 0uLL) {
@@ -2598,6 +2603,7 @@ uint64_t blood_ui_set_theme(uint64_t host, uint64_t light) {
     BORROW_SHELL(s, host);
     if (!s || light > 1uLL) return 0uLL;
     s->theme_light = (light != 0uLL);
+    ui_gpu_set_theme(s->gpu, s->theme_light);
     if (s->headless) return 1uLL;
     if (!s->hwnd) return 0uLL;
     BOOL dark = s->theme_light ? FALSE : TRUE;

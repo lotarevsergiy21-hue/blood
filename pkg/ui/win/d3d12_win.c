@@ -460,6 +460,8 @@ struct UiGpu {
     uint64_t                    dev_gen;
     UiWinSurface                surf;
     bool                        headless;
+    bool                        theme_light;
+    bool                        target_theme_light;
     uint32_t                    width_pt, height_pt;
     uint32_t                    px_w, px_h;
     float                       scale;
@@ -683,12 +685,54 @@ static void write_tex_srv(ID3D12Device *dev, ID3D12Resource *tex, DXGI_FORMAT fm
     ID3D12Device_CreateShaderResourceView(dev, tex, &d, dst);
 }
 
+static void fill_opaque_clear_rgba(bool theme_light, float out[4]) {
+    if (theme_light) {
+        float v = ui_win_srgb_to_lin(236u);
+        out[0] = v;
+        out[1] = v;
+        out[2] = v;
+    } else {
+        float d = ui_win_srgb_to_lin(22u);
+        out[0] = d;
+        out[1] = d;
+        out[2] = ui_win_srgb_to_lin(24u);
+    }
+    out[3] = 1.0f;
+}
+
+static void drop_offscreen_target(UiGpu *g) {
+    COM_RELEASE(g->target_tex);
+    g->target_state = D3D12_RESOURCE_STATE_COMMON;
+    g->target_theme_light = false;
+}
+
+static bool create_offscreen_target(UiGpu *g, uint32_t pw, uint32_t ph, bool theme_light) {
+    if (!g || !g->shared || !g->shared->device) return false;
+    ID3D12Device *dev = g->shared->device;
+    D3D12_CLEAR_VALUE cv;
+    memset(&cv, 0, sizeof(cv));
+    cv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    fill_opaque_clear_rgba(theme_light, cv.Color);
+    g->target_tex = create_tex2d(
+        dev, pw, ph, DXGI_FORMAT_B8G8R8A8_TYPELESS,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv
+    );
+    if (!g->target_tex) return false;
+    D3D12_RENDER_TARGET_VIEW_DESC rtvd;
+    memset(&rtvd, 0, sizeof(rtvd));
+    rtvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    g->target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    g->target_theme_light = theme_light;
+    ID3D12Device_CreateRenderTargetView(dev, g->target_tex, &rtvd, rtv_cpu(g, RTV_SLOT_HEADLESS));
+    return true;
+}
+
 static void drop_targets(UiGpu *g) {
     for (uint32_t i = 0u; i < SWAPCHAIN_BUFFERS; i++) COM_RELEASE(g->sc_bufs[i]);
-    COM_RELEASE(g->target_tex);
+    drop_offscreen_target(g);
     COM_RELEASE(g->readback_buf);
     g->readback_cap = 0uLL;
-    g->target_state = D3D12_RESOURCE_STATE_COMMON;
 }
 
 static void release_swapchain(UiGpu *g) {
@@ -747,29 +791,13 @@ static bool configure_targets(UiGpu *g) {
     g->px_w = pw;
     g->px_h = ph;
 
+    if (g->headless) return create_offscreen_target(g, pw, ph, g->theme_light);
+
     ID3D12Device *dev = g->shared->device;
     D3D12_RENDER_TARGET_VIEW_DESC rtvd;
     memset(&rtvd, 0, sizeof(rtvd));
     rtvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-
-    if (g->headless) {
-        D3D12_CLEAR_VALUE cv;
-        memset(&cv, 0, sizeof(cv));
-        cv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-        cv.Color[0] = ui_win_srgb_to_lin(22u);
-        cv.Color[1] = ui_win_srgb_to_lin(22u);
-        cv.Color[2] = ui_win_srgb_to_lin(24u);
-        cv.Color[3] = 1.0f;
-        g->target_tex = create_tex2d(
-            dev, pw, ph, DXGI_FORMAT_B8G8R8A8_TYPELESS,
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv
-        );
-        if (!g->target_tex) return false;
-        g->target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        ID3D12Device_CreateRenderTargetView(dev, g->target_tex, &rtvd, rtv_cpu(g, RTV_SLOT_HEADLESS));
-        return true;
-    }
 
     // Swapchain path (DirectComposition or HWND).
     if (!g->swapchain) {
@@ -1026,6 +1054,7 @@ UiGpu *ui_gpu_create(const UiWinSurface *surf, uint32_t width_pt, uint32_t heigh
     if (!g) return NULL;
     if (surf) g->surf = *surf;
     g->headless = (!surf || surf->kind == UI_WIN_SURFACE_HEADLESS);
+    g->theme_light = g->surf.theme_light;
     g->width_pt = width_pt > 0u ? width_pt : 1u;
     g->height_pt = height_pt > 0u ? height_pt : 1u;
     g->scale = (isfinite(scale) && scale >= 0.5f) ? scale : 1.0f;
@@ -1072,6 +1101,12 @@ void ui_gpu_destroy(UiGpu *g) {
     free(g->tris);
     free(g->quads);
     free(g);
+}
+
+void ui_gpu_set_theme(UiGpu *g, bool light) {
+    if (!g) return;
+    g->theme_light = light;
+    g->surf.theme_light = light;
 }
 
 bool ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -1396,7 +1431,13 @@ uint64_t ui_gpu_render(
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
     if (!check_device_ok(g) || !configure_targets(g)) return 0uLL;
+    bool theme_light = g->theme_light;
     bool use_offscreen = g->headless || ((flags & UI_PRESENT_OFFSCREEN) != 0u);
+    if (use_offscreen && g->target_tex && g->target_theme_light != theme_light) {
+        wait_gpu_idle(g);
+        drop_offscreen_target(g);
+        if (!create_offscreen_target(g, g->px_w, g->px_h, theme_light)) return 0uLL;
+    }
     if (!use_offscreen) {
         wait_frame_latency(g, FRAME_LATENCY_WAIT_MS);
     }
@@ -1569,25 +1610,7 @@ uint64_t ui_gpu_render(
 
     // Choose & validate render target BEFORE consuming dirty atlas rows.
     if (use_offscreen && !g->target_tex && g->px_w > 0u && g->px_h > 0u) {
-        D3D12_CLEAR_VALUE cv;
-        memset(&cv, 0, sizeof(cv));
-        cv.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-        cv.Color[0] = ui_win_srgb_to_lin(22u);
-        cv.Color[1] = ui_win_srgb_to_lin(22u);
-        cv.Color[2] = ui_win_srgb_to_lin(24u);
-        cv.Color[3] = 1.0f;
-        g->target_tex = create_tex2d(
-            g->shared->device, g->px_w, g->px_h, DXGI_FORMAT_B8G8R8A8_TYPELESS,
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &cv
-        );
-        if (g->target_tex) {
-            D3D12_RENDER_TARGET_VIEW_DESC rtvd;
-            memset(&rtvd, 0, sizeof(rtvd));
-            rtvd.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-            rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-            g->target_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            ID3D12Device_CreateRenderTargetView(g->shared->device, g->target_tex, &rtvd, rtv_cpu(g, RTV_SLOT_HEADLESS));
-        }
+        (void)create_offscreen_target(g, g->px_w, g->px_h, theme_light);
     }
     ID3D12Resource *rt_res = NULL;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv;
@@ -1646,15 +1669,12 @@ uint64_t ui_gpu_render(
         barrier_transition(g->cmd, g->atlas_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
 
-    // Clear target: opaque dark backing in headless/HWND mode, transparent alpha=0 for DComp.
+    // Clear target: transparent alpha=0 for onscreen DComp, active theme opaque backing otherwise.
     float clear_rgba[4];
     if (g->surf.kind == UI_WIN_SURFACE_DCOMP && !use_offscreen) {
         clear_rgba[0] = 0.0f; clear_rgba[1] = 0.0f; clear_rgba[2] = 0.0f; clear_rgba[3] = 0.0f;
     } else {
-        clear_rgba[0] = ui_win_srgb_to_lin(22u);
-        clear_rgba[1] = ui_win_srgb_to_lin(22u);
-        clear_rgba[2] = ui_win_srgb_to_lin(24u);
-        clear_rgba[3] = 1.0f;
+        fill_opaque_clear_rgba(theme_light, clear_rgba);
     }
     ID3D12GraphicsCommandList_OMSetRenderTargets(g->cmd, 1u, &rtv, FALSE, NULL);
     ID3D12GraphicsCommandList_ClearRenderTargetView(g->cmd, rtv, clear_rgba, 0u, NULL);
