@@ -1,0 +1,137 @@
+/// Regression tests verifying repeatable `@objc_block` rejects non-copyable and mutable captures
+/// during type checking (pointing at the capture) while accepting copyable captures.
+namespace blood.check
+
+priv const OBJC_BLOCK_TEST_HDR: str = """
+namespace std
+trait Discard {}
+trait Clone {}
+trait Copy {}
+namespace objc
+@repr(transparent) pub linear struct ObjcBlock<Sig> { priv raw: u64 }
+@repr(transparent) pub linear struct OnceBlock<Sig> { priv raw: u64 }
+pub fn drop_block(move b: ObjcBlock<fn() -> ()>) {
+    let ObjcBlock { raw } = move b
+    let _ = raw
+}
+pub fn drop_once(move b: OnceBlock<fn() -> ()>) {
+    let OnceBlock { raw } = move b
+    let _ = raw
+}
+namespace repro
+extern service Block {
+    @objc_block("repeatable") fn make(f: () -> ()) -> objc.ObjcBlock<fn() -> ()>
+    @objc_block("once") fn make_once(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
+}
+@derive(Copy) struct Point { x: u64, y: u64 }
+struct Boxed { name: str }
+fn use_str(_s: str) {}
+fn use_u64(_n: u64) {}
+fn use_slice(_s: [u8]) {}
+fn use_boxed(_b: Boxed) {}
+fn use_any<T>(_x: T) {}
+"""
+
+priv fn objc_block_diag_message(d: blood.Diag) -> str {
+    for arg in d.args {
+        if arg is .Word { text } { return text.clone() }
+    }
+    ""
+}
+
+test "repeatable @objc_block rejects str, non-copy struct, slice, and mut captures during check" {
+    let tail = " }); objc.drop_block(move b) }"
+    let cases: Vec<(str, str)> = [
+        ("fn bad(fruit: str) needs { Block } { let b = Block.make({ => use_str(fruit)$tail",
+            "heap owner"),
+        ("fn bad(box: Boxed) needs { Block } { let b = Block.make({ => use_boxed(box)$tail",
+            "@derive(Copy)"),
+        ("fn bad(mut n: u64) needs { Block } { let b = Block.make({ => n += 1$tail",
+            "mutably"),
+        ("fn bad(s: [u8]) needs { Block } { let b = Block.make({ => use_slice(s)$tail",
+            "reference"),
+        ("fn bad<T>(x: T) needs { Block } { let b = Block.make({ => use_any(x)$tail",
+            "generic type parameter"),
+    ]
+    for row in cases {
+        let (src, want_substr) = row
+        let msg = try {
+            let _ = ct_check_program_at(
+                "$OBJC_BLOCK_TEST_HDR\n$src", "repro.bad", "repro.blood",
+            )?
+            "ACCEPTED"
+        } catch {
+            blood.Rejected { diags } => {
+                assert diags.len() >= 1
+                assert blood.code_name(diags[0].code) == "second_class_closure"
+                assert diags[0].site is .Expr
+                objc_block_diag_message(diags[0])
+            }
+            other => fail other
+        }
+        assert msg.contains("repeatable `@objc_block`")
+        assert msg.contains(want_substr)
+    }
+}
+
+test "repeatable @objc_block diagnostic points at capture expression, not whole closure" {
+    let src = "fn bad(fruit: str) needs { Block } {\n"
+        .concat("    let b = Block.make({ => use_str(fruit) })\n")
+        .concat("    objc.drop_block(move b)\n}")
+    let full = "$OBJC_BLOCK_TEST_HDR\n$src"
+    let tree = blood.parse(full)?
+    let cap_id = try {
+        let _ = ct_check_program_at(full, "repro.bad", "repro.blood")?
+        std.u32.MAX
+    } catch {
+        blood.Rejected { diags } => {
+            assert diags.len() >= 1
+            assert blood.code_name(diags[0].code) == "second_class_closure"
+            match diags[0].site {
+                .Expr { id } => id
+                _ => std.u32.MAX
+            }
+        }
+        other => fail other
+    }
+    assert cap_id != std.u32.MAX
+    let rows = blood.resolve.resolve_items_at(
+        tree,
+        [i.to_u32() for i in 0..tree.items.len()],
+        blood.Names {
+            bindings: Map.new(), by_hash: Map.new(), prelude: blood.resolve.std_prelude(),
+        },
+        "repro.blood",
+    )?
+    let def = rows[rows.len() - 1].draft.def
+    assert cap_id.to_u64() < def.exprs.len()
+    assert !(def.exprs[cap_id.to_u64()] is .Closure)
+}
+
+test "repeatable @objc_block accepts copyable captures during check" {
+    let ok_u64 = "fn ok(n: u64) needs { Block } {\n"
+        .concat("    let b = Block.make({ => use_u64(n) })\n")
+        .concat("    objc.drop_block(move b)\n}")
+    let ok_pt = "fn ok(p: Point) needs { Block } {\n"
+        .concat("    let b = Block.make({ => use_u64(p.x) })\n")
+        .concat("    objc.drop_block(move b)\n}")
+    let ok_once = "fn ok(n: u64) needs { Block } {\n"
+        .concat("    let b = Block.make_once({ => use_u64(n) })\n")
+        .concat("    objc.drop_once(move b)\n}")
+    for src in [ok_u64, ok_pt, ok_once] {
+        let got = try {
+            let checked = ct_check_program_at(
+                "$OBJC_BLOCK_TEST_HDR\n$src", "repro.ok", "repro.blood",
+            )?
+            if checked.cfg.blocks.rows.len() > 0 { "ok" } else { "empty" }
+        } catch {
+            blood.Rejected { diags } => {
+                let code = if diags.len() > 0 { blood.code_name(diags[0].code) } else { "none" }
+                let msg = if diags.len() > 0 { objc_block_diag_message(diags[0]) } else { "" }
+                "rejected:$code:$msg"
+            }
+            other => fail other
+        }
+        assert got == "ok"
+    }
+}
