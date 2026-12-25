@@ -1,0 +1,248 @@
+/// Regressions for read-only `for x in xs` over elements holding inline `@interior_mut` cells.
+namespace blood.check
+
+priv const FOR_CELL_PRE: str = """
+namespace std
+pub fn std.text.len(s: str) -> u64 = @intrinsic("str_len")
+namespace std.sync
+@interior_mut
+pub struct Cell { pub raw: u64 }
+pub struct Lock { pub state: Cell }
+pub struct Worker { pub name: str, pub jobs: Cell }
+pub struct Nested { pub tag: u64, pub lock: Lock }
+pub fn load(c: Cell) -> u64 { c.raw }
+pub fn read_worker(w: Worker) -> u64 { std.text.len(w.name) + load(w.jobs) }
+pub fn take_worker(move w: Worker) -> u64 { std.text.len(w.name) }
+pub fn take_str(move s: str) -> u64 { std.text.len(s) }
+pub fn make_worker(n: u64) -> Worker { Worker { name: "ann", jobs: Cell { raw: n } } }
+pub fn push_worker(mut ws: std.Vec<Worker>) { std.Vec.push<Worker>(mut ws, make_worker(0)) }
+"""
+
+priv fn for_cell_probe(
+    src: str,
+) -> blood.own.ProbeBody fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    blood.own.compile_probe_closed("${blood.own.STRICT_STD}${FOR_CELL_PRE}\n${src}", ".probe")?
+}
+
+priv fn for_cell_verdict(
+    src: str,
+) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    for_cell_probe(src)?.verdict
+}
+
+priv fn for_cell_accepts_and_plans(
+    src: str,
+) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported, compiler.InvalidBir } {
+    let p = for_cell_probe(src)?
+    assert p.verdict == "accepted"
+    let checked = blood.own.check_body_full(p.cfg.clone(), p.env, p.callees, .None)?
+    let _ = blood.link.plan_unit(checked, [], p.env)?
+}
+
+test "for read borrows Vec, array, and slice elements holding inline interior_mut cells" {
+    for_cell_accepts_and_plans("""
+pub fn probe(ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += std.text.len(w.name) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += read_worker(w) + load(w.jobs) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(cs: std.Vec<Cell>) -> u64 {
+    let n: u64 = 0
+    for c in cs { n += load(c) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(ns: std.Vec<Nested>) -> u64 {
+    let n: u64 = 0
+    for item in ns { n += item.tag + load(item.lock.state) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(ws: [Worker; 2]) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += read_worker(w) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe() -> u64 {
+    let ws: [Worker; 2] = [make_worker(1), make_worker(2)]
+    let n: u64 = 0
+    for w in ws { n += read_worker(w) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe() -> u64 {
+    let n: u64 = 0
+    for w in [make_worker(1), make_worker(2)] { n += read_worker(w) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(ws: [Worker]) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += read_worker(w) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for Worker { name, jobs } in ws { n += std.text.len(name) + load(jobs) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(ps: std.Vec<(u64, Cell)>) -> u64 {
+    let n: u64 = 0
+    for (tag, cell) in ps { n += tag + load(cell) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for _ in ws { n += 1 }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(ws: [Worker; 0]) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += read_worker(w) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+pub fn probe(grid: [[Worker; 2]; 2]) -> u64 {
+    let n: u64 = 0
+    for w in grid[0] { n += read_worker(w) }
+    n
+}
+""")?
+    for_cell_accepts_and_plans("""
+@inline fn run_once(f: () -> u64) -> u64 { f() }
+pub fn probe(ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += run_once({ => read_worker(w) }) }
+    n
+}
+""")?
+}
+
+test "for read over inline interior_mut elements still rejects copy, move, write, and aliasing" {
+    let copy_elem = for_cell_verdict("""
+pub fn probe(ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for w in ws { let dup = w; n += std.text.len(dup.name) }
+    n
+}
+""")?
+    assert copy_elem == "not_copyable"
+
+    let write_field = for_cell_verdict("""
+pub fn probe(ws: std.Vec<Worker>) {
+    for w in ws { w.name = "bob" }
+}
+""")?
+    assert write_field == "check:cannot_mutate_immutable_borrow"
+
+    let move_elem = for_cell_verdict("""
+pub fn probe(ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += take_worker(move w) }
+    n
+}
+""")?
+    assert move_elem == "check:move_from_index"
+
+    let move_field = for_cell_verdict("""
+pub fn probe(ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += take_str(move w.name) }
+    n
+}
+""")?
+    assert move_field == "check:move_from_index"
+
+    let push_vec = for_cell_verdict("""
+pub fn probe(mut ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for w in ws { push_worker(mut ws); n += std.text.len(w.name) }
+    n
+}
+""")?
+    assert push_vec == "aliased_loop_source"
+
+    let write_arr = for_cell_verdict("""
+pub fn probe(mut ws: [Worker; 2]) -> u64 {
+    let n: u64 = 0
+    for w in ws { ws[0] = make_worker(9); n += std.text.len(w.name) }
+    n
+}
+""")?
+    assert write_arr == "aliased_loop_source"
+
+    let write_grid = for_cell_verdict("""
+pub fn probe(mut grid: [[Worker; 2]; 2]) -> u64 {
+    let n: u64 = 0
+    for w in grid[0] { grid[0][0] = make_worker(9); n += std.text.len(w.name) }
+    n
+}
+""")?
+    assert write_grid == "aliased_loop_source"
+}
+
+test "for read over inline interior_mut elements executes with expected values" {
+    let sync_std = """
+namespace std.sync
+@interior_mut
+pub struct Cell { pub raw: u64 }
+pub fn load(c: Cell) -> u64 { c.raw }
+"""
+    let src = """
+namespace app
+struct Worker { tag: u64, jobs: std.sync.Cell }
+fn mk(tag: u64, raw: u64) -> Worker { Worker { tag, jobs: std.sync.Cell { raw } } }
+fn sum_slice(ws: [Worker]) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += w.tag + std.sync.load(w.jobs) }
+    n
+}
+fn sum_arr(ws: [Worker; 2]) -> u64 {
+    let n: u64 = 0
+    for Worker { tag, jobs } in ws { n += tag + std.sync.load(jobs) }
+    n
+}
+fn sum_vec(ws: std.Vec<Worker>) -> u64 {
+    let n: u64 = 0
+    for w in ws { n += w.tag + std.sync.load(w.jobs) }
+    n
+}
+fn entry() -> u64 {
+    let v = std.Vec.new<Worker>()
+    std.Vec.push<Worker>(mut v, mk(1, 10))
+    std.Vec.push<Worker>(mut v, mk(2, 20))
+    let a: [Worker; 2] = [mk(3, 30), mk(4, 40)]
+    sum_vec(v) + sum_arr(a) + sum_slice(a)
+}
+"""
+    let std_files: Vec<(str, str)> = [
+        ("vec.blood", FSP_STD),
+        ("rt.blood", FSP_RT),
+        ("sync.blood", sync_std),
+    ]
+    assert check_k2_run(std_files, src, "app.entry", 400000)? == 187
+}
