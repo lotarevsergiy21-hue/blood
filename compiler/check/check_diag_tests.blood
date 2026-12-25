@@ -500,3 +500,300 @@ test "infer_evidence_ty rewrites multi-hop candidate slots up to four hops and s
     assert sf.slots == [2u16, 0u16]
     assert sf.forwarded
 }
+
+test "catch enum struct pattern suggests or-pattern and omits catch-all for multi-error arms" {
+    let hdr = """
+namespace t
+pub struct Full {}
+pub enum Clash { Same { x: i64 }, Near { y: i64 } }
+pub enum Units { A, B }
+pub enum Solo { Only { x: i64 } }
+pub enum Wrap { One(i64), Two(i64) }
+pub enum Many { A, B, C, D, G }
+pub struct Outer { err: Clash }
+priv fn step(x: i64) -> i64 fails { Full, Clash } {
+    if x == 0 { fail Full {} }
+    if x == 1 { fail Clash.Same { x: 1 } }
+    x
+}
+priv fn only_clash() -> i64 fails { Clash } { fail Clash.Same { x: 1 } }
+priv fn only_units() -> i64 fails { Full, Units } { fail Units.A }
+priv fn only_solo() -> i64 fails { Full, Solo } { fail Solo.Only { x: 1 } }
+priv fn only_wrap() -> i64 fails { Full, Wrap } { fail Wrap.One(1) }
+priv fn only_many() -> i64 fails { Full, Many } { fail Many.A }
+priv fn only_outer() -> i64 fails { Outer } { fail Outer { err: Clash.Same { x: 1 } } }
+"""
+    // Multi-error catch: shows full or-pattern and does not suggest `_` or binding directly.
+    let multi_src = """
+${hdr}pub fn run(x: i64) -> i64 {
+    try { step(x)? } catch { Full => 1, Clash { .. } => 2 }
+}
+"""
+    let .Some(md) = check_first_diag(multi_src, "t.run")? else { assert false; return }
+    assert md.code is .UnsupportedPattern
+    assert blood.diag_fix(md) == ""
+    let multi_msg = check_diag_word(md, 0)
+    let clash_or = "t.Clash.Same { .. } | t.Clash.Near { .. }"
+    assert multi_msg.contains("match all variants with `$clash_or`")
+    assert multi_msg.contains("`t.Clash.Same { .. }`")
+    assert !multi_msg.contains("bind it directly")
+    assert !multi_msg.contains("match with `_`")
+
+    // The suggested pattern compiles.
+    let multi_ok = """
+${hdr}pub fn run(x: i64) -> i64 {
+    try { step(x)? } catch { Full => 1, $clash_or => 2 }
+}
+"""
+    assert check_first_diag(multi_ok, "t.run")? is .None
+
+    // Single-error catch: shows full or-pattern and keeps bind / `_`.
+    let single_src = """
+${hdr}pub fn run() -> i64 {
+    try { only_clash()? } catch { Clash { .. } => 2 }
+}
+"""
+    let .Some(sd) = check_first_diag(single_src, "t.run")? else { assert false; return }
+    let single_msg = check_diag_word(sd, 0)
+    assert single_msg.contains("match all variants with `$clash_or`")
+    assert single_msg.contains("bind it directly, or match with `_`")
+
+    // Or-pattern arm containing an enum struct pattern omits bind / `_`.
+    let or_src = """
+${hdr}pub fn run(x: i64) -> i64 {
+    try { step(x)? } catch { Clash { .. } | Full => 2 }
+}
+"""
+    let .Some(od) = check_first_diag(or_src, "t.run")? else { assert false; return }
+    let or_msg = check_diag_word(od, 0)
+    assert or_msg.contains("match all variants with `$clash_or`")
+    assert !or_msg.contains("bind it directly")
+    assert !or_msg.contains("match with `_`")
+
+    // Unit-variant enum omits `{ .. }`, and the suggested pattern compiles.
+    let unit_src = """
+${hdr}pub fn run() -> i64 {
+    try { only_units()? } catch { Full => 1, Units { .. } => 2 }
+}
+"""
+    let .Some(ud) = check_first_diag(unit_src, "t.run")? else { assert false; return }
+    let units_or = "t.Units.A | t.Units.B"
+    assert check_diag_word(ud, 0).contains("match all variants with `$units_or`")
+    let unit_ok = """
+${hdr}pub fn run() -> i64 {
+    try { only_units()? } catch { Full => 1, $units_or => 2 }
+}
+"""
+    assert check_first_diag(unit_ok, "t.run")? is .None
+
+    // Single-variant enum names that variant without `|`, and compiles.
+    let solo_src = """
+${hdr}pub fn run() -> i64 {
+    try { only_solo()? } catch { Full => 1, Solo { .. } => 2 }
+}
+"""
+    let .Some(sld) = check_first_diag(solo_src, "t.run")? else { assert false; return }
+    let solo_msg = check_diag_word(sld, 0)
+    assert solo_msg.contains("name the variant `t.Solo.Only { .. }`")
+    assert !solo_msg.contains("|")
+    let solo_ok = """
+${hdr}pub fn run() -> i64 {
+    try { only_solo()? } catch { Full => 1, t.Solo.Only { .. } => 2 }
+}
+"""
+    assert check_first_diag(solo_ok, "t.run")? is .None
+
+    // Enum with > 4 variants shows a two-variant `|` example without claiming completeness.
+    let many_src = """
+${hdr}pub fn run() -> i64 {
+    try { only_many()? } catch { Full => 1, Many { .. } => 2 }
+}
+"""
+    let .Some(mnd) = check_first_diag(many_src, "t.run")? else { assert false; return }
+    let many_msg = check_diag_word(mnd, 0)
+    assert many_msg.contains("combine variants with `|` (such as `t.Many.A | t.Many.B`)")
+    assert !many_msg.contains("match all variants")
+    assert !many_msg.contains("match with `_`")
+    let many_ok = """
+${hdr}pub fn run() -> i64 {
+    try { only_many()? } catch { Full => 1, t.Many.A | t.Many.B => 2, _ => 3 }
+}
+"""
+    assert check_first_diag(many_ok, "t.run")? is .None
+
+    // Nested struct pattern in catch keeps `_` guidance.
+    let nested_src = """
+${hdr}pub fn run() -> i64 {
+    try { only_outer()? } catch { Outer { err: Clash { .. } } => 2 }
+}
+"""
+    let .Some(nd) = check_first_diag(nested_src, "t.run")? else { assert false; return }
+    assert check_diag_word(nd, 0).contains("match with `_`")
+
+    // Sealed enum outside its home hides private variants.
+    let raw = blood.SigVariant { name: "Raw", fields: [], private: true }
+    let open = blood.SigVariant { name: "Open", fields: [] }
+    let origin = blood.NominalOrigin { a: 9, b: 4 }
+    let mixed_sig = fx_sig([], .Enum { origin, ownership: .Affine, variants: [raw.clone(), open] })
+    let mixed_env = sf_realm(
+        fx_env([], mixed_sig),
+        ["sec.Vault"],
+        [.Some("sec")],
+        "out.use",
+        .Some("out"),
+        "pkg/a/out.blood",
+        .User,
+    )
+    let slot = blood.SlotPath { slots: [0] }
+    let .Some(mix_err) = catch_enum_struct_error(mixed_env, slot, 2, 1, .Whole)? else {
+        assert false
+        return
+    }
+    let mix_msg = check_diag_word(mix_err.diags[0], 0)
+    assert mix_msg.contains("`sec.Vault.Open`")
+    assert !mix_msg.contains("Raw")
+    assert !mix_msg.contains("match all variants")
+
+    // Single-error or-pattern (group_count == 1, alt_count == 2) omits bind / `_`.
+    let one_or_src = """
+${hdr}pub fn run() -> i64 {
+    try { only_clash()? } catch { Clash { .. } | Clash.Same { .. } => 2 }
+}
+"""
+    let .Some(ood) = check_first_diag(one_or_src, "t.run")? else { assert false; return }
+    let ood_msg = check_diag_word(ood, 0)
+    assert ood_msg.contains("match all variants with `$clash_or`")
+    assert !ood_msg.contains("bind it directly")
+    assert !ood_msg.contains("match with `_`")
+
+    // Tuple-variant enum emits `{ .. }` form matching `error_pattern`, and compiles.
+    let wrap_src = """
+${hdr}pub fn run() -> i64 {
+    try { only_wrap()? } catch { Full => 1, Wrap { .. } => 2 }
+}
+"""
+    let .Some(wd) = check_first_diag(wrap_src, "t.run")? else { assert false; return }
+    let wrap_or = "t.Wrap.One { .. } | t.Wrap.Two { .. }"
+    assert check_diag_word(wd, 0).contains("match all variants with `$wrap_or`")
+    let wrap_ok = """
+${hdr}pub fn run() -> i64 {
+    try { only_wrap()? } catch { Full => 1, $wrap_or => 2 }
+}
+"""
+    assert check_first_diag(wrap_ok, "t.run")? is .None
+
+    // Public variant carrying a private field is hidden when sealed (matches privacy_sealed).
+    let secret = blood.SigField {
+        name: "s", ty: blood.Ordinal.of(0), has_default: false, private: true,
+    }
+    let leaked = blood.SigVariant { name: "Leaked", fields: [secret], private: false }
+    let open2 = blood.SigVariant { name: "Open", fields: [] }
+    let pf_sig = fx_sig(
+        [.Unit], .Enum { origin, ownership: .Affine, variants: [leaked, open2.clone()] },
+    )
+    let pf_env = sf_realm(
+        fx_env([], pf_sig),
+        ["sec.Vault"],
+        [.Some("sec")],
+        "out.use",
+        .Some("out"),
+        "pkg/a/out.blood",
+        .User,
+    )
+    let .Some(pf_err) = catch_enum_struct_error(pf_env, slot, 2, 1, .Whole)? else {
+        assert false
+        return
+    }
+    let pf_msg = check_diag_word(pf_err.diags[0], 0)
+    assert !pf_msg.contains("Leaked")
+    assert pf_msg.contains("`sec.Vault.Open`")
+
+    // Sealed all-private enum and linear enum (linear never suggests `_`).
+    let all_priv_sig = fx_sig([], .Enum { origin, ownership: .Affine, variants: [raw] })
+    let priv_env = sf_realm(
+        fx_env([], all_priv_sig),
+        ["sec.Vault"],
+        [.Some("sec")],
+        "out.use",
+        .Some("out"),
+        "pkg/a/out.blood",
+        .User,
+    )
+    let .Some(priv_err) = catch_enum_struct_error(priv_env, slot, 2, 1, .Whole)? else {
+        assert false
+        return
+    }
+    let priv_msg = check_diag_word(priv_err.diags[0], 0)
+    assert !priv_msg.contains("Raw")
+    assert priv_msg.contains("separate final `e` or `_` arm")
+
+    let lin_sig = fx_sig([], .Enum { origin, ownership: .Linear, variants: [open2.clone()] })
+    let lin_env = sf_realm(
+        fx_env([], lin_sig),
+        ["sec.Vault"],
+        [.Some("sec")],
+        "out.use",
+        .Some("out"),
+        "pkg/a/out.blood",
+        .User,
+    )
+    let .Some(lin_one) = catch_enum_struct_error(lin_env, slot, 1, 1, .Whole)? else {
+        assert false
+        return
+    }
+    assert check_diag_word(lin_one.diags[0], 0).ends_with(": bind it directly")
+    assert !check_diag_word(lin_one.diags[0], 0).contains("`_`")
+    let .Some(lin_multi) = catch_enum_struct_error(lin_env, slot, 2, 1, .Whole)? else {
+        assert false
+        return
+    }
+    assert check_diag_word(lin_multi.diags[0], 0).contains("separate final `e` arm")
+    assert !check_diag_word(lin_multi.diags[0], 0).contains("`_`")
+
+    // Dotless root-namespace enum, keyword-escaped name, and non-nominal variant (`IO.eof`).
+    let root_sig = fx_sig([], .Enum { origin, ownership: .Affine, variants: [open2.clone()] })
+    let root_env = sf_realm(
+        fx_env([], root_sig), ["Clash"], [.None], "run", .None, "src/main.blood", .User,
+    )
+    let .Some(root_err) = catch_enum_struct_error(root_env, slot, 1, 1, .Whole)? else {
+        assert false
+        return
+    }
+    assert check_diag_word(root_err.diags[0], 0).contains("name the variant `Clash.Open`")
+
+    let move_var = blood.SigVariant { name: "move", fields: [] }
+    let kw_sig = fx_sig([], .Enum { origin, ownership: .Affine, variants: [open2, move_var] })
+    let kw_env = sf_realm(
+        fx_env([], kw_sig),
+        ["if.Vault"],
+        [.Some("if")],
+        "if.run",
+        .Some("if"),
+        "src/main.blood",
+        .User,
+    )
+    let .Some(kw_err) = catch_enum_struct_error(kw_env, slot, 2, 1, .Whole)? else {
+        assert false
+        return
+    }
+    let kw_msg = check_diag_word(kw_err.diags[0], 0)
+    assert kw_msg.starts_with("`r#if.Vault` is an enum")
+    assert kw_msg.contains("`r#if.Vault.Open | r#if.Vault.r#move`")
+
+    let eof_var = blood.SigVariant { name: "eof", fields: [] }
+    let io_sig = fx_sig([], .Enum { origin, ownership: .Affine, variants: [eof_var] })
+    let io_env = sf_realm(
+        fx_env([], io_sig),
+        ["sec.IO"],
+        [.Some("sec")],
+        "sec.run",
+        .Some("sec"),
+        "src/main.blood",
+        .User,
+    )
+    let .Some(io_err) = catch_enum_struct_error(io_env, slot, 2, 1, .Whole)? else {
+        assert false
+        return
+    }
+    assert !check_diag_word(io_err.diags[0], 0).contains("IO.eof")
+}

@@ -127,6 +127,56 @@ pub fn unhandled_path_args(env: Env, path: blood.SlotPath) -> Vec<blood.DiagArg>
 /// The most variants that `error_pattern` lists.
 priv const PATTERN_VARIANTS: u64 = 4
 
+@derive(Copy)
+priv enum VariantCover { All, Partial }
+
+priv struct EnumVariantPatterns {
+    priv items: Vec<str>
+    priv cover: VariantCover
+}
+
+priv fn catch_variant_pattern(owner: str, v: blood.SigVariant) -> str {
+    let variant = blood.print.escape_path("$owner.${v.name}")
+    if v.fields.len() == 0 { variant } else { "$variant { .. }" }
+}
+
+priv fn catch_enum_variant_patterns(
+    env: Env,
+    row: u32,
+    sealed: bool,
+    name: str,
+    variants: [blood.SigVariant],
+    limit: u64,
+) -> EnumVariantPatterns {
+    let ns = call_before_last_dot(name)
+    let leaf: u64 = if ns.len() == 0 {
+        if name.len() != 0 && name.byte(0) == '.' { 1 } else { 0 }
+    } else if ns.len() + 1 <= name.len() {
+        ns.len() + 1
+    } else {
+        name.len()
+    }
+    let owner_leaf = name[leaf..name.len()]
+    let items: Vec<str> = []
+    let cover: VariantCover = if variants.len() == 0 { .Partial } else { .All }
+    for v in variants {
+        let hidden = sealed
+            && blood.resolve.privacy_sealed(env.sigs, row, .Consume { name: v.name.clone() })
+                is .Some
+        // A path such as `IO.eof` reads as a field, not as a variant.
+        if hidden || !blood.resolve.nominal_spelling(owner_leaf, v.name) {
+            cover = .Partial
+            continue
+        }
+        if items.len() < limit {
+            items.push(catch_variant_pattern(name, v))
+        } else {
+            cover = .Partial
+        }
+    }
+    EnumVariantPatterns { items, cover }
+}
+
 /// The pattern to suggest for the error at `path` in a `catch`. An enum refuses `E { .. }`
 /// (`pat_enum_struct_error`), so it gets its variants. `e`, which binds any error, stands in for an
 /// enum with more than `PATTERN_VARIANTS` and for an error that this body can't match by name.
@@ -140,18 +190,13 @@ pub fn error_pattern(env: Env, path: blood.SlotPath) -> str {
             "${blood.print.escape_path(name)} { .. }"
         }
         blood.SigNode.Enum { variants, .. } => {
-            if variants.len() == 0 || variants.len() > PATTERN_VARIANTS { return "e" }
-            let ns = call_before_last_dot(name)
-            let leaf: u64 = if ns.len == 0 { 0 } else { ns.len + 1 }
-            let out: Vec<str> = []
-            for v in variants {
-                if sealed && blood.resolve.privacy_sealed(env.sigs, k, blood.resolve.PrivacySite.Consume { name: v.name.clone() }) is .Some(_) { return "e" }
-                // A path such as `IO.eof` reads as a field, not as a variant.
-                if !blood.resolve.nominal_spelling(name[leaf..name.len], v.name) { return "e" }
-                let variant = blood.print.escape_path("$name.${v.name}")
-                out.push(if v.fields.len() == 0 { variant } else { "$variant { .. }" })
+            let collected = catch_enum_variant_patterns(
+                env, k, sealed, name, variants.view_of(), PATTERN_VARIANTS,
+            )
+            match collected.cover {
+                .All => std.text.join(collected.items, " | ")
+                .Partial => "e"
             }
-            std.text.join(out, " | ")
         }
         _ => "e"
     }
@@ -241,8 +286,107 @@ priv fn catch_check_slots(env: Env, s: State, expected: Vec<PatSlot>, got: Vec<P
     }
 }
 
-priv fn catch_branch_plan(env: Env, mut s: State, pats: Vec<std.meta.Pat>, t: blood.TyId, at: blood.Site) -> PatPlan fails { blood.Rejected, blood.Unsupported } {
+/// Refuse `Enum { .. }` at the top level of a `catch` arm with copy-pasteable variant syntax.
+/// Shares `catch_enum_variant_patterns` with `error_pattern` so sealing and spelling rules stay
+/// identical, omits `e`/`_` when the `catch` handles multiple errors or the arm is already an
+/// or-pattern, and omits `_` for `linear` enums.
+priv fn catch_enum_struct_error(
+    env: Env,
+    owner: blood.SlotPath,
+    group_count: u64,
+    alt_count: u64,
+    at: blood.Site,
+) -> Option<blood.Rejected> fails { blood.Unsupported } {
+    let .Enum { variants, ownership } = nominal_sig_view(env, owner, at)?.node else {
+        return .None
+    }
+    let linear = ownership.is_linear()
+    let single_err_arm = group_count == 1 && alt_count == 1
+    let tail = if linear { "or bind it directly" } else { "bind it directly, or match with `_`" }
+    let bare_tail = if linear { "bind it directly" } else { tail.clone() }
+    let sep_arm = if linear {
+        "a separate final `e` arm"
+    } else {
+        "a separate final `e` or `_` arm"
+    }
+    let name_opt = call_target_name(env, owner)
+    let actions = match (name_opt, blood.row_at(env.sigs, owner)) {
+        (.Some(name), .Some(row)) => {
+            let sealed = agg_build_sealed(env, owner, at)?
+            let collected = catch_enum_variant_patterns(
+                env, row, sealed, name, variants.view_of(), PATTERN_VARIANTS,
+            )
+            let count = collected.items.len()
+            match collected.cover {
+                .All if count >= 2 => {
+                    let first = collected.items[0]
+                    let all_pat = std.text.join(collected.items, " | ")
+                    let head = "name a variant (such as `$first`)"
+                    if single_err_arm {
+                        "$head, match all variants with `$all_pat`, $tail"
+                    } else {
+                        "$head, or match all variants with `$all_pat`"
+                    }
+                }
+                .All if count == 1 => {
+                    let only = collected.items[0]
+                    if single_err_arm {
+                        "name the variant `$only`, $tail"
+                    } else {
+                        "name the variant `$only`"
+                    }
+                }
+                _ if count >= 2 => {
+                    let pair = "${collected.items[0]} | ${collected.items[1]}"
+                    if single_err_arm {
+                        "combine variants with `|` (such as `$pair`), $tail"
+                    } else {
+                        "combine variants with `|` (such as `$pair`)"
+                    }
+                }
+                _ if count == 1 => {
+                    let one = collected.items[0]
+                    if single_err_arm {
+                        "name a variant (such as `$one`), $tail"
+                    } else {
+                        "name a variant (such as `$one`)"
+                    }
+                }
+                _ => if single_err_arm { bare_tail } else { "handle remaining errors in $sep_arm" }
+            }
+        }
+        _ => if single_err_arm {
+            "name a variant, combine variants with `|`, $tail"
+        } else {
+            "name a variant, or combine variants with `|`"
+        }
+    }
+    let subject = match name_opt {
+        .Some(name) => "`${blood.print.escape_path(name)}` is an enum and"
+        .None => "an enum"
+    }
+    let text = "$subject cannot be matched with a struct pattern: $actions"
+    .Some(reject(at, .UnsupportedPattern, [.Word { text }]))
+}
+
+priv fn catch_branch_plan(
+    env: Env,
+    mut s: State,
+    pats: Vec<std.meta.Pat>,
+    error: blood.SlotPath,
+    t: blood.TyId,
+    group_count: u64,
+    alt_count: u64,
+    at: blood.Site,
+) -> PatPlan fails { blood.Rejected, blood.Unsupported } {
     if pats.len() == 0 { fail missing(at, blood.Construct.Malformed) }
+    for p in pats {
+        if p.id < env.d.pats.len() && env.d.pats[p.id] is .Struct {
+            if catch_enum_struct_error(env, error, group_count, alt_count, at)? is .Some(err) {
+                fail err
+            }
+        }
+    }
     let place = PatPlace { path: [], t }
     if pats.len() == 1 { return pat_walk(env, mut s, pats[0], place, at, PatTrail { ids: [] })? }
     let rows: Vec<PatRow> = Vec.with_capacity(pats.len())
@@ -317,9 +461,12 @@ priv fn catch_arm(
     let a = site(arm.body)
     let wildcard = env.d.pats[arm.pat.id] is std.meta.PatNode.Wildcard
     let union_bind = env.d.pats[arm.pat.id] is std.meta.PatNode.Bind
+    let alt_count: u64 = 0
+    for br in branches { alt_count += br.pats.len() }
     let plans: Vec<PatPlan> = Vec.with_capacity(branches.len())
     for br in branches {
-        let plan = catch_branch_plan(env, mut s, br.pats, groups[br.index].t, a)?
+        let g = groups[br.index]
+        let plan = catch_branch_plan(env, mut s, br.pats, g.error, g.t, groups.len(), alt_count, a)?
         if !wildcard && !union_bind && plans.len() != 0 {
             for row in plan.rows { catch_check_slots(env, s, plans[0].rows[0].slots, row.slots, a)? }
         }
