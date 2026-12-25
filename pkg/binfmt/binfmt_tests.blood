@@ -4089,3 +4089,157 @@ test "plan_adhoc accepts dual-export streaming prefix" {
     let pref = plan_adhoc(img.view_of()[0..512], 4096u64, "test") ?? (fail TestError.Bad)
     assert pref.sig_off == full.sig_off && pref.identifier == "test"
 }
+
+test "x86 scanner rejects XOP, fisttp, and one-byte opcodes invalid in 64-bit mode" {
+    // XOP map 8 (imm8), map 9 (no imm), and map 10 (imm32) decode as LegacyExt.
+    let vprotd = decode_instruction(b"\x8f\xe8\x78\xc2\xc9\x0c", 0)
+    assert vprotd.len == 6
+    assert vprotd.kind is .Some(.LegacyExt)
+    assert vprotd.opcode == 0xC2
+
+    let vprotd_scan = scan_x86_64(b"\x8f\xe8\x78\xc2\xc9\x0c\xc3")
+    assert vprotd_scan.instructions == 2
+    assert vprotd_scan.undecodable == 0
+    assert vprotd_scan.hits.len() == 1
+    assert !uses_vex(vprotd_scan)
+    assert !is_baseline_compatible(vprotd_scan)
+
+    let vprotd_sib = decode_instruction(b"\x8f\xe8\x78\xc2\x4c\x24\x08\x0c", 0)
+    assert vprotd_sib.len == 8
+    assert vprotd_sib.kind is .Some(.LegacyExt)
+
+    let vprotd_rxb0 = decode_instruction(b"\x8f\x08\x78\xc2\xc9\x0c", 0)
+    assert vprotd_rxb0.len == 6
+    assert vprotd_rxb0.kind is .Some(.LegacyExt)
+
+    let vfrczss = scan_x86_64(b"\x8f\xe9\x78\x82\xc1\xc3")
+    assert vfrczss.instructions == 2
+    assert vfrczss.undecodable == 0
+    assert vfrczss.hits.len() == 1
+    assert vfrczss.hits[0].kind is .LegacyExt
+    assert vfrczss.hits[0].opcode == 0x82
+
+    let tbm_bextr = scan_x86_64(b"\x8f\xea\xf8\x10\xc0\x11\x22\x33\x44\xc3")
+    assert tbm_bextr.instructions == 2
+    assert tbm_bextr.undecodable == 0
+    assert tbm_bextr.hits.len() == 1
+    assert tbm_bextr.hits[0].kind is .LegacyExt
+    assert tbm_bextr.hits[0].opcode == 0x10
+
+    // Truncated XOP, reserved XOP maps (11..=31), and 0x8F /4 are undecodable.
+    assert decode_instruction(b"\x8f", 0).len == 0
+    assert decode_instruction(b"\x8f\xe8", 0).len == 0
+    assert decode_instruction(b"\x8f\xe8\x78", 0).len == 0
+    assert decode_instruction(b"\x8f\xe8\x78\xc2", 0).len == 0
+    assert decode_instruction(b"\x8f\xe8\x78\xc2\xc9", 0).len == 0
+    assert decode_instruction(b"\x8f\xea\x78\x10\xc0\x11\x22\x33", 0).len == 0
+    assert decode_instruction(b"\x8f\xeb\x78\x10\xc0\x00\x00\x00\x00", 0).len == 0
+    assert !is_baseline_compatible(scan_x86_64(b"\x8f\xeb\x78\x10\xc0\x00\x00\x00\x00"))
+    assert decode_instruction(b"\x8f\x20", 0).len == 0
+    assert decode_instruction(b"\x8f\xe0", 0).len == 0
+    assert decode_instruction(b"\x8f\x04", 0).len == 0
+    assert !is_baseline_compatible(scan_x86_64(b"\x8f\xe0"))
+
+    // Baseline 0x8F /0 (pop r/m) remains clean.
+    assert baseline_single_passes(b"\x8f\xc0")
+    assert baseline_single_passes(b"\x8f\x00")
+    assert baseline_single_passes(b"\x8f\x04\x24")
+    assert baseline_single_passes(b"\x8f\x44\x24\x08")
+    assert baseline_single_passes(b"\x66\x8f\xc0")
+    assert baseline_single_passes(b"\x41\x8f\xc0")
+
+    // SSE3 fisttp (DB/DD/DF /1 with memory ModRM) reports Sse3.
+    let fisttpl = decode_instruction(b"\xdb\x08", 0)
+    assert fisttpl.len == 2
+    assert fisttpl.kind is .Some(.Sse3)
+    assert fisttpl.opcode == 0xDB
+
+    let fisttpll_scan = scan_x86_64(b"\xdd\x4c\x24\xf0\xc3")
+    assert fisttpll_scan.instructions == 2
+    assert fisttpll_scan.undecodable == 0
+    assert fisttpll_scan.hits.len() == 1
+    assert fisttpll_scan.hits[0].kind is .Sse3
+    assert fisttpll_scan.hits[0].opcode == 0xDD
+    assert !is_baseline_compatible(fisttpll_scan)
+
+    let fisttps = decode_instruction(b"\xdf\x08", 0)
+    assert fisttps.len == 2
+    assert fisttps.kind is .Some(.Sse3)
+    assert fisttps.opcode == 0xDF
+
+    let fisttpl_66 = decode_instruction(b"\x66\xdb\x08", 0)
+    assert fisttpl_66.len == 3
+    assert fisttpl_66.kind is .Some(.Sse3)
+
+    let fisttpll_rex = decode_instruction(b"\x48\xdd\x08", 0)
+    assert fisttpll_rex.len == 3
+    assert fisttpll_rex.kind is .Some(.Sse3)
+
+    assert decode_instruction(b"\xdb", 0).len == 0
+    assert decode_instruction(b"\xdd\x4c\x24", 0).len == 0
+
+    // Baseline x87 siblings (including DB C8..CF fcmovne with mod == 3) stay clean.
+    assert baseline_single_passes(b"\xdb\xc8")
+    assert baseline_single_passes(b"\xdb\xcf")
+    assert baseline_single_passes(b"\xdb\x00")
+    assert baseline_single_passes(b"\xdd\x00")
+    assert baseline_single_passes(b"\xdf\x00")
+    assert baseline_single_passes(b"\xdb\xe2")
+    assert baseline_single_passes(b"\xdd\x18")
+    assert baseline_single_passes(b"\xdf\x18")
+
+    // Fast path (>= 17 bytes remaining) must also classify XOP and fisttp.
+    let xop_padded: [u8; 22] = [
+        0x8F, 0xE8, 0x78, 0xC2, 0xC9, 0x0C,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    ]
+    let xop_fast = scan_x86_64(xop_padded)
+    assert xop_fast.instructions == 17
+    assert xop_fast.undecodable == 0
+    assert xop_fast.hits.len() == 1
+    assert xop_fast.hits[0].kind is .LegacyExt
+    assert !is_baseline_compatible(xop_fast)
+
+    let fisttp_padded: [u8; 20] = [
+        0xDD, 0x4C, 0x24, 0xF0,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+    ]
+    let fisttp_fast = scan_x86_64(fisttp_padded)
+    assert fisttp_fast.instructions == 17
+    assert fisttp_fast.undecodable == 0
+    assert fisttp_fast.hits.len() == 1
+    assert fisttp_fast.hits[0].kind is .Sse3
+    assert !is_baseline_compatible(fisttp_fast)
+
+    // All 20 one-byte opcodes invalid in baseline 64-bit mode (incl. 0xD5 AAD/REX2 and 0xD6 SALC).
+    let invalid_ops: [u8; 20] = [
+        0x06, 0x07, 0x0E, 0x16, 0x17, 0x1E, 0x1F, 0x27, 0x2F, 0x37,
+        0x3F, 0x60, 0x61, 0x82, 0x9A, 0xCE, 0xD4, 0xD5, 0xD6, 0xEA,
+    ]
+    for op in invalid_ops {
+        let buf: [u8; 18] = [
+            op, 0xC0,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+            0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+        ]
+        assert decode_instruction(buf, 0).len == 0
+        let scan = scan_x86_64(buf)
+        assert scan.undecodable == 1
+        assert !is_baseline_compatible(scan)
+    }
+
+    // Invalid 0x06 must not swallow a following VEX prefix.
+    let bad_then_vex = scan_x86_64(b"\x06\xc5\xf9\xef\xc0\xc3\x90\x90")
+    assert bad_then_vex.undecodable == 1
+    assert bad_then_vex.instructions == 4
+    assert bad_then_vex.hits.len() == 1
+    assert bad_then_vex.hits[0].at == 1
+    assert bad_then_vex.hits[0].kind is .Vex
+    assert !is_baseline_compatible(bad_then_vex)
+
+    let prefixed_bad = scan_x86_64(b"\x66\x06")
+    assert prefixed_bad.undecodable == 2
+    assert !is_baseline_compatible(prefixed_bad)
+}
