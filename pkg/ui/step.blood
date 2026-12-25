@@ -732,17 +732,15 @@ priv fn laid_modal_covers(
     false
 }
 
-/// Returns `true` when `node` lies in a `DISABLED` subtree of preorder-sorted `d.marks`.
+namespace ui.engine
+
+/// Returns `true` when `node` or an ancestor carries `ui.DISABLED`.
 @budget(max_heap_allocs: 0)
-priv fn pending_node_disabled(d: ui.engine.Decl, node: u64) -> bool {
-    if !ui.engine.has_any_disabled(d) { return false }
-    for mk in d.marks {
-        let start = mk.node.to_u64()
-        if start > node { break }
-        if (mk.flags & ui.DISABLED) != 0 && node < d.end[start].to_u64() { return true }
-    }
-    false
+priv fn pending_node_disabled(d: Decl, node: u64) -> bool {
+    has_any_disabled(d) && is_disabled_node(d, node)
 }
+
+namespace ui
 
 /// Scrolls ancestor `View.scroll` containers before `commit` so a pending `Cmds.focus` target
 /// currently outside its viewport becomes visible and eligible for `resolve_pending_focus`.
@@ -758,7 +756,7 @@ priv fn reveal_pending_focus_scroll<Msg>(mut w: Scene<Msg>) -> bool {
         return false
     }
     if !(ui.engine.role_tag(w.slab.v.decl, ni) is .Press | .Field) { return false }
-    if pending_node_disabled(w.slab.v.decl, ni) { return false }
+    if ui.engine.pending_node_disabled(w.slab.v.decl, ni) { return false }
     let plan_moved = false
     let .Some(plan) = walk_pending_focus_scroll(
         w.slab.v.decl, w.slab.laid, mut w.eph, w.now_ns, ni, .Plan, mut plan_moved,
