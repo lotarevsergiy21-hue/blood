@@ -573,6 +573,211 @@ priv fn resolve_pending_focus<Msg>(mut w: Scene<Msg>) -> Option<ui.authority.Tar
     .None
 }
 
+/// Whether the pending-focus scroll walk only computes visibility or commits scroll updates.
+@derive(Copy, Eq)
+priv enum ScrollRevealMode { Plan, Apply }
+
+/// Resulting clipped screen bounds from `walk_pending_focus_scroll` and whether any scroll moved.
+@derive(Copy)
+priv struct ScrollRevealResult {
+    priv rect: ui.Rect
+    priv needs_scroll: bool
+}
+
+/// Walks ancestors of laid node `ni` from inside out, scrolling `View.scroll` containers only
+/// when the visible slice falls completely outside their viewport. Returns `.None` if the target
+/// has zero or non-finite bounds, zero declared opacity, or is clipped empty by a non-scroll box.
+@budget(max_heap_allocs: 0)
+priv fn walk_pending_focus_scroll(
+    d: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    mut eph: ui.engine.Ephemera,
+    now_ns: u64,
+    ni: u64,
+    mode: ScrollRevealMode,
+    mut moved: bool,
+) -> Option<ScrollRevealResult> {
+    let target = laid.target[ni]
+    if !ui.engine.finite_rect(target) || !(target.w > 0.0 && target.h > 0.0) { return .None }
+    let op0 = d.style_of(ni).opacity
+    if !std.f32.is_finite(op0) || !(op0 > 0.0) { return .None }
+    let vis = target
+    let needs_scroll = false
+    let cur = d.parent[ni]
+    while cur != ui.NO_NODE {
+        let i = cur.to_u64()
+        if i >= laid.target.len() { return .None }
+        let op = d.style_of(i).opacity
+        if !std.f32.is_finite(op) || !(op > 0.0) { return .None }
+        let k = d.kind[i]
+        if k is .Scroll {
+            let (inner, _) = ui.engine.inner_clip_box(d.style_of(i), laid.target[i])
+            if !ui.engine.finite_rect(inner) || !(inner.w > 0.0 && inner.h > 0.0) { return .None }
+            let scroll_id = d.id[i]
+            let at = eph.scroll_at(scroll_id, now_ns).x
+            let rel_top = vis.y - inner.y
+            let rel_bot = rel_top + vis.h
+            let next_at = if rel_bot <= at || rel_top >= at + inner.h {
+                let extent = ui.engine.content_h_laid(d, i, laid.target)
+                let limit = ui.nonneg_f32(extent - inner.h)
+                let desired = if vis.h >= inner.h || rel_top < at {
+                    rel_top
+                } else {
+                    rel_bot - inner.h
+                }
+                let clamped = ui.engine.clamp(desired, limit)
+                if clamped != at {
+                    if mode is .Apply {
+                        if eph.scroll_by(scroll_id, clamped - at, limit, now_ns) {
+                            needs_scroll = true
+                            moved = true
+                        }
+                    } else {
+                        needs_scroll = true
+                    }
+                }
+                if mode is .Apply { eph.scroll_at(scroll_id, now_ns).x } else { clamped }
+            } else {
+                at
+            }
+            let shifted = ui.Rect { x: vis.x, y: vis.y - next_at, w: vis.w, h: vis.h }
+            vis = ui.engine.clip_to(inner, shifted)
+            if !(vis.w > 0.0 && vis.h > 0.0) { return .None }
+        } else if d.clips_children(i) || k is .List {
+            let (inner, _) = ui.engine.inner_clip_box(d.style_of(i), laid.target[i])
+            vis = ui.engine.clip_to(inner, vis)
+            if !(vis.w > 0.0 && vis.h > 0.0) { return .None }
+        }
+        cur = d.parent[i]
+    }
+    .Some(ScrollRevealResult { rect: vis, needs_scroll })
+}
+
+/// Computes the laid, scroll-shifted, ancestor-clipped bounds of `k`, or `.None` when hidden.
+@budget(max_heap_allocs: 0)
+priv fn laid_backdrop_clip(
+    d: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    eph: ui.engine.Ephemera,
+    now_ns: u64,
+    k: u64,
+) -> Option<ui.Rect> {
+    let r = laid.target[k]
+    if !ui.engine.finite_rect(r) || !(r.w > 0.0 && r.h > 0.0) { return .None }
+    let cur = k
+    loop {
+        let op = d.style_of(cur).opacity
+        if !std.f32.is_finite(op) || !(op > 0.0) { return .None }
+        let p = d.parent[cur]
+        if p == ui.NO_NODE { break .Some(r) }
+        let pi = p.to_u64()
+        if pi >= laid.target.len() { return .None }
+        let pk = d.kind[pi]
+        if pk is .Scroll {
+            let off = eph.scroll_at(d.id[pi], now_ns).x
+            r = ui.Rect { x: r.x, y: r.y - off, w: r.w, h: r.h }
+        }
+        if d.clips_children(pi) || pk is .Scroll | .List {
+            let (inner, _) = ui.engine.inner_clip_box(d.style_of(pi), laid.target[pi])
+            r = ui.engine.clip_to(inner, r)
+            if !(r.w > 0.0 && r.h > 0.0) { return .None }
+        }
+        cur = pi
+    }
+}
+
+/// Returns `true` when `node` or any ancestor declares `overlay: true` (matching `commit`).
+@budget(max_heap_allocs: 0)
+priv fn node_in_overlay(d: ui.engine.Decl, node: u64) -> bool {
+    loop (cur: u64 = node) {
+        if d.is_overlay(cur) { break true }
+        let p = d.parent[cur]
+        if p == ui.NO_NODE { break false } else { continue(p.to_u64()) }
+    }
+}
+
+/// Returns `true` when `cover` contains `vis` in exact `f64` arithmetic (avoiding `f32`
+/// `x + w` rounding drift in repeated `clip_to` calls).
+@budget(max_heap_allocs: 0)
+priv fn rect_contains_f64(cover: ui.Rect, vis: ui.Rect) -> bool {
+    cover.x <= vis.x
+        && cover.y <= vis.y
+        && cover.x.to_f64() + cover.w.to_f64() >= vis.x.to_f64() + vis.w.to_f64()
+        && cover.y.to_f64() + cover.h.to_f64() >= vis.y.to_f64() + vis.h.to_f64()
+}
+
+/// Returns `true` when a laid modal backdrop in front of `ni` covers `vis` entirely.
+@budget(max_heap_allocs: 0)
+priv fn laid_modal_covers(
+    d: ui.engine.Decl,
+    laid: ui.engine.Laid,
+    eph: ui.engine.Ephemera,
+    now_ns: u64,
+    ni: u64,
+    vis: ui.Rect,
+) -> bool {
+    let own_overlay = node_in_overlay(d, ni)
+    let ni_end = d.end[ni].to_u64()
+    for k in 0..d.len() {
+        if k >= laid.target.len() { break }
+        let k_end = d.end[k].to_u64()
+        if (ni >= k && ni < k_end) || (ni < k && k < ni_end) { continue }
+        if own_overlay && k <= ni { continue }
+        if !ui.engine.is_modal_backdrop(d, k) { continue }
+        if laid_backdrop_clip(d, laid, eph, now_ns, k) is .Some(cover)
+            && rect_contains_f64(cover, vis) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `node` lies in a `DISABLED` subtree of preorder-sorted `d.marks`.
+@budget(max_heap_allocs: 0)
+priv fn pending_node_disabled(d: ui.engine.Decl, node: u64) -> bool {
+    if !ui.engine.has_any_disabled(d) { return false }
+    for mk in d.marks {
+        let start = mk.node.to_u64()
+        if start > node { break }
+        if (mk.flags & ui.DISABLED) != 0 && node < d.end[start].to_u64() { return true }
+    }
+    false
+}
+
+/// Scrolls ancestor `View.scroll` containers before `commit` so a pending `Cmds.focus` target
+/// currently outside its viewport becomes visible and eligible for `resolve_pending_focus`.
+@budget(max_heap_allocs: 0)
+priv fn reveal_pending_focus_scroll<Msg>(mut w: Scene<Msg>) -> bool {
+    let .Some(pf) = w.pending_focus else { return false }
+    if !target_live_admitted(w.authority, pf) { return false }
+    let id = ui.Id { bits: pf.owner.key }
+    if !w.eph.focus.is_none() && w.eph.focus != id { return false }
+    let .Some(node) = w.slab.v.decl.find(id) else { return false }
+    let ni = node.to_u64()
+    if w.slab.v.decl.len() != w.slab.laid.target.len() || ni >= w.slab.laid.target.len() {
+        return false
+    }
+    if !(ui.engine.role_tag(w.slab.v.decl, ni) is .Press | .Field) { return false }
+    if pending_node_disabled(w.slab.v.decl, ni) { return false }
+    let plan_moved = false
+    let .Some(plan) = walk_pending_focus_scroll(
+        w.slab.v.decl, w.slab.laid, mut w.eph, w.now_ns, ni, .Plan, mut plan_moved,
+    ) else { return false }
+    if !plan.needs_scroll { return false }
+    let vp = ui.Rect { x: 0.0, y: 0.0, w: w.slab.v.vw, h: w.slab.v.vh }
+    let vp_vis = ui.engine.clip_to(vp, plan.rect)
+    if !(vp_vis.w > 0.0 && vp_vis.h > 0.0) { return false }
+    if w.slab.v.decl.has_overlay
+        && laid_modal_covers(w.slab.v.decl, w.slab.laid, w.eph, w.now_ns, ni, vp_vis) {
+        return false
+    }
+    let moved = false
+    let _ = walk_pending_focus_scroll(
+        w.slab.v.decl, w.slab.laid, mut w.eph, w.now_ns, ni, .Apply, mut moved,
+    )
+    moved
+}
+
 /// Number of semantic accessibility nodes committed in the window's latest frame.
 @budget(max_heap_allocs: 0)
 pub fn Scene.a11y_count<Msg>(w: ui.Scene<Msg>) -> u64 {
@@ -1379,6 +1584,8 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
                 w.routing.routes_hash = w.live_routes_hash
             }
         } else {
+            // `can_reuse_shown_pose` requires `w.pending_focus is .None`.
+            if reveal_pending_focus_scroll(mut w) { w.scroll_moved = true }
             let old_shown_gen = w.shown_pose_gen
             if !build && w.motion.morph.pending {
                 ui.engine.ensure_track_capacity(mut w.motion, w.slab.v.decl, w.slab.shown, kind)

@@ -392,3 +392,328 @@ test "Routing.prepare drops decorative hits even when supplied out of order or d
     assert w.routing.staged.tabs[0].owner.key == ok.bits
 }
 
+// --- #3949: cmds.focus reveals off-screen controls inside View.scroll ---
+
+priv enum ScrollFocusMsg {
+    Focus(ui.Id)
+    Edit(str)
+    Noop
+}
+
+priv struct ScrollFocusState {
+    priv modal_open: bool = false
+    priv last_edit: str = ""
+}
+
+priv fn scroll_form_draw(s: ScrollFocusState, mut v: ui.View<ScrollFocusMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("form", ui.Box { gap: 8.0 }) { mut v =>
+            v.scroll("list", ui.Box { h: .Fixed { pt: 200.0 }, gap: 8.0 }) { mut v =>
+                for i in 0..30u32 {
+                    v.field(
+                        "f$i",
+                        "Field $i",
+                        "",
+                        ui.FieldSpec { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 30.0 } },
+                    ) { move text => .Edit(move text) }
+                }
+                v.button_box(
+                    "tail_btn",
+                    "Tail",
+                    .Fixed { pt: 120.0 },
+                    .Fixed { pt: 30.0 },
+                    ui.StyleId.none(),
+                    .Noop,
+                )
+                v.rect("tail_row", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 30.0 } })
+                v.on_click(.Noop)
+                let clip_st = v.style(ui.Style { clip_children: true })
+                v.col(
+                    "clip_box",
+                    ui.Box { style: clip_st, w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 20.0 } },
+                ) { mut v =>
+                    v.spacer("pad", .Fixed { pt: 10.0 }, .Fixed { pt: 60.0 })
+                    v.button_box(
+                        "hidden_btn",
+                        "Hidden",
+                        .Fixed { pt: 80.0 },
+                        .Fixed { pt: 20.0 },
+                        ui.StyleId.none(),
+                        .Noop,
+                    )
+                }
+            }
+        }
+        ui.kit.dialog(mut v, "dlg", s.modal_open, "Blocked", .Dark, .Noop) { mut v =>
+            v.button("ok", "OK", .Noop)
+        }
+    }
+}
+
+priv fn scroll_form_on(
+    mut s: ScrollFocusState,
+    move msg: ScrollFocusMsg,
+    move cmds: ui.Cmds<ScrollFocusMsg>,
+) -> ui.Cmds<ScrollFocusMsg> {
+    match move msg {
+        .Focus(id) => cmds.focus(id)
+        .Edit(text) => { s.last_edit = move text }
+        .Noop => {}
+    }
+    cmds
+}
+
+priv fn nested_scroll_focus_draw(_s: ScrollFocusState, mut v: ui.View<ScrollFocusMsg>) {
+    v.scroll("outer", ui.Box.fill()) { mut v =>
+        v.spacer("top", .Fixed { pt: 80.0 }, .Fixed { pt: 400.0 })
+        v.scroll("inner", ui.Box { w: .Fill, h: .Fixed { pt: 160.0 } }) { mut v =>
+            v.spacer("in_pad", .Fixed { pt: 80.0 }, .Fixed { pt: 260.0 })
+            v.field(
+                "deep",
+                "Deep",
+                "",
+                ui.FieldSpec { w: .Fixed { pt: 160.0 }, h: .Fixed { pt: 30.0 } },
+            ) { move text => .Edit(move text) }
+        }
+    }
+}
+
+test "cmds.focus scrolls off-screen fields, buttons, and on_click rows into view (#3949)" {
+    let w = ui.Scene.open<ScrollFocusMsg>(256, 320.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = ScrollFocusState {}
+    let _ = w.step_with(s, mut sh, text, scroll_form_draw)
+
+    let list = ui.key("root").child("form").child("list")
+    let f0 = list.child("f0")
+    let f29 = list.child("f29")
+    let tail_btn = list.child("tail_btn")
+    let tail_row = list.child("tail_row")
+    assert w.scroll_of(list) == 0.0
+
+    // Focusing an off-screen field scrolls it into view, sets focus, and places the caret.
+    ui.dispatch_with(mut w, mut s, .Focus(f29), scroll_form_draw, scroll_form_on)
+    let _ = w.step_with(s, mut sh, text, scroll_form_draw)
+    assert w.focused() == f29
+    assert w.focus_visible()
+    assert w.scroll_of(list) > 0.0
+    let .Some(list_rect) = w.rect_of(list) else { assert false; return }
+    let .Some(f29_rect) = w.rect_of(f29) else { assert false; return }
+    assert f29_rect.y >= list_rect.y
+    assert f29_rect.y + f29_rect.h <= list_rect.y + list_rect.h
+    w.input_with(mut s, .Key { key: .Char { ch: 120u32 } }, scroll_form_draw, scroll_form_on)
+    assert s.last_edit == "x"
+
+    // Off-screen button and on_click row also scroll into view and take focus.
+    ui.dispatch_with(mut w, mut s, .Focus(tail_btn), scroll_form_draw, scroll_form_on)
+    let _ = w.step_with(s, mut sh, text, scroll_form_draw)
+    assert w.focused() == tail_btn
+    ui.dispatch_with(mut w, mut s, .Focus(tail_row), scroll_form_draw, scroll_form_on)
+    let _ = w.step_with(s, mut sh, text, scroll_form_draw)
+    assert w.focused() == tail_row
+
+    // Focusing the first field (now scrolled above the viewport) scrolls back to the top.
+    ui.dispatch_with(mut w, mut s, .Focus(f0), scroll_form_draw, scroll_form_on)
+    let _ = w.step_with(s, mut sh, text, scroll_form_draw)
+    assert w.focused() == f0
+    assert w.scroll_of(list) == 0.0
+}
+
+test "cmds.focus scrolls nested View.scroll ancestors in one step (#3949)" {
+    let w = ui.Scene.open<ScrollFocusMsg>(64, 320.0, 300.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = ScrollFocusState {}
+    let _ = w.step_with(s, mut sh, text, nested_scroll_focus_draw)
+
+    let outer = ui.key("outer")
+    let inner = outer.child("inner")
+    let deep = inner.child("deep")
+    assert w.scroll_of(outer) == 0.0
+    assert w.scroll_of(inner) == 0.0
+
+    ui.dispatch_with(mut w, mut s, .Focus(deep), nested_scroll_focus_draw, scroll_form_on)
+    let _ = w.step_with(s, mut sh, text, nested_scroll_focus_draw)
+    assert w.focused() == deep
+    assert w.scroll_of(inner) > 0.0
+    assert w.scroll_of(outer) > 0.0
+    let .Some(deep_rect) = w.rect_of(deep) else { assert false; return }
+    assert deep_rect.y >= 0.0
+    assert deep_rect.y + deep_rect.h <= 300.0
+}
+
+test "cmds.focus does not scroll behind a modal or for non-scroll clipped nodes (#3949)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let list = ui.key("root").child("form").child("list")
+    let f29 = list.child("f29")
+    let hidden = list.child("clip_box").child("hidden_btn")
+
+    // An open full-viewport modal suppresses background scroll-into-view.
+    let wm = ui.Scene.open<ScrollFocusMsg>(256, 320.0, 480.0)
+    wm.prefer(.Instant)
+    let sm = ScrollFocusState { modal_open: true }
+    let _ = wm.step_with(sm, mut sh, text, scroll_form_draw)
+    ui.dispatch_with(mut wm, mut sm, .Focus(f29), scroll_form_draw, scroll_form_on)
+    let _ = wm.step_with(sm, mut sh, text, scroll_form_draw)
+    assert wm.scroll_of(list) == 0.0
+    assert wm.focused() != f29
+
+    // A control clipped out by an inner non-scroll `clip_children` container does not scroll.
+    let wc = ui.Scene.open<ScrollFocusMsg>(256, 320.0, 480.0)
+    wc.prefer(.Instant)
+    let sc = ScrollFocusState { modal_open: false }
+    let _ = wc.step_with(sc, mut sh, text, scroll_form_draw)
+    ui.dispatch_with(mut wc, mut sc, .Focus(hidden), scroll_form_draw, scroll_form_on)
+    let _ = wc.step_with(sc, mut sh, text, scroll_form_draw)
+    assert wc.scroll_of(list) == 0.0
+    assert wc.focused().is_none()
+}
+
+test "cmds.focus with deferred confirmation scrolls and activates focus on present (#3949)" {
+    let w = ui.Scene.open<ScrollFocusMsg>(256, 320.0, 480.0)
+    w.prefer(.Instant)
+    w.auto_confirm = false
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = ScrollFocusState {}
+    let _ = w.step_with(s, mut sh, text, scroll_form_draw)
+    let .Some(s0) = w.prepared_stamp() else { assert false; return }
+    let r0 = ui.authority.Submission { stamp: s0, device_gen: 0, fence: s0.rev }
+    assert w.submit_present(r0)
+    assert w.confirm_present(r0, .Displayed)
+
+    let list = ui.key("root").child("form").child("list")
+    let f29 = list.child("f29")
+    ui.dispatch_with(mut w, mut s, .Focus(f29), scroll_form_draw, scroll_form_on)
+    let _ = w.step_with(s, mut sh, text, scroll_form_draw)
+    assert w.scroll_of(list) > 0.0
+    assert w.focused().is_none()
+    // Once staged, pending_focus is cleared so a subsequent user scroll is not snapped back.
+    assert w.pending_focus is .None
+    let .Some(s1) = w.prepared_stamp() else { assert false; return }
+    let r1 = ui.authority.Submission { stamp: s1, device_gen: 0, fence: s1.rev }
+    assert w.submit_present(r1)
+    assert w.confirm_present(r1, .Displayed)
+    assert w.focused() == f29
+}
+
+priv fn scroll_guards_draw(_s: ScrollFocusState, mut v: ui.View<ScrollFocusMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.scroll("list", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 80.0 } }) { mut v =>
+            v.button_box(
+                "partial",
+                "Partial",
+                .Fixed { pt: 120.0 },
+                .Fixed { pt: 40.0 },
+                ui.StyleId.none(),
+                .Noop,
+            )
+            v.spacer("gap", .Fixed { pt: 10.0 }, .Fixed { pt: 200.0 })
+            v.button_box(
+                "disabled_btn",
+                "Disabled",
+                .Fixed { pt: 120.0 },
+                .Fixed { pt: 30.0 },
+                ui.StyleId.none(),
+                .Noop,
+            )
+            v.describe(ui.DISABLED, "")
+            let zero_st = v.style(ui.Style { opacity: 0.0 })
+            v.button_box(
+                "invis_btn",
+                "Invisible",
+                .Fixed { pt: 120.0 },
+                .Fixed { pt: 30.0 },
+                zero_st,
+                .Noop,
+            )
+            v.col("invis_parent", ui.Box { style: zero_st, h: .Fixed { pt: 30.0 } }) { mut v =>
+                v.button_box(
+                    "invis_child",
+                    "Hidden child",
+                    .Fixed { pt: 120.0 },
+                    .Fixed { pt: 30.0 },
+                    ui.StyleId.none(),
+                    .Noop,
+                )
+            }
+        }
+    }
+}
+
+priv fn stacked_modal_scroll_draw(_s: ScrollFocusState, mut v: ui.View<ScrollFocusMsg>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.button("bg", "Behind", .Noop)
+        ui.kit.dialog(mut v, "lower", true, "Lower", .Dark, .Noop) { mut v =>
+            v.button("l_ok", "Lower OK", .Noop)
+        }
+        ui.kit.dialog(mut v, "upper", true, "Upper", .Dark, .Noop) { mut v =>
+            v.scroll("mscroll", ui.Box { h: .Fixed { pt: 100.0 } }) { mut v =>
+                v.spacer("pad", .Fixed { pt: 80.0 }, .Fixed { pt: 260.0 })
+                v.field(
+                    "mfield",
+                    "Modal field",
+                    "",
+                    ui.FieldSpec { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 30.0 } },
+                ) { move text => .Edit(move text) }
+            }
+        }
+    }
+}
+
+test "cmds.focus respects disabled, opacity, and partial guards; scrolls top modal (#3949)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let list = ui.key("root").child("list")
+    let targets: [ui.Id; 3] = [
+        list.child("disabled_btn"),
+        list.child("invis_btn"),
+        list.child("invis_parent").child("invis_child"),
+    ]
+    for target in targets {
+        let w = ui.Scene.open<ScrollFocusMsg>(64, 320.0, 240.0)
+        w.prefer(.Instant)
+        let s = ScrollFocusState {}
+        let _ = w.step_with(s, mut sh, text, scroll_guards_draw)
+        ui.dispatch_with(mut w, mut s, .Focus(target), scroll_guards_draw, scroll_form_on)
+        let _ = w.step_with(s, mut sh, text, scroll_guards_draw)
+        assert w.scroll_of(list) == 0.0
+        assert w.focused().is_none()
+    }
+
+    // Partially visible pending_focus must not adjust the scroll offset.
+    let wp = ui.Scene.open<ScrollFocusMsg>(64, 320.0, 240.0)
+    wp.prefer(.Instant)
+    let sp = ScrollFocusState {}
+    let _ = wp.step_with(sp, mut sh, text, scroll_guards_draw)
+    let partial = list.child("partial")
+    let .Some(pick) = wp.control(partial) else { assert false; return }
+    assert wp.eph.scroll_by(list, 20.0, 250.0, 0)
+    wp.pending_focus = .Some(pick.target)
+    wp.pending = .Paint
+    let _ = wp.step_with(sp, mut sh, text, scroll_guards_draw)
+    assert wp.scroll_of(list) == 20.0
+    assert wp.focused() == partial
+
+    // Top modal's own scroll view scrolls even when stacked above an earlier modal backdrop.
+    let wm = ui.Scene.open<ScrollFocusMsg>(128, 640.0, 480.0)
+    wm.prefer(.Instant)
+    let sm = ScrollFocusState {}
+    let _ = wm.step_with(sm, mut sh, text, stacked_modal_scroll_draw)
+    let mscroll = ui.key("root")
+        .child("upper")
+        .child("center")
+        .child("middle")
+        .child("panel")
+        .child("mscroll")
+    let mfield = mscroll.child("mfield")
+    assert wm.scroll_of(mscroll) == 0.0
+    ui.dispatch_with(mut wm, mut sm, .Focus(mfield), stacked_modal_scroll_draw, scroll_form_on)
+    let _ = wm.step_with(sm, mut sh, text, stacked_modal_scroll_draw)
+    assert wm.scroll_of(mscroll) > 0.0
+    assert wm.focused() == mfield
+}
