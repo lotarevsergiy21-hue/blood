@@ -2,8 +2,7 @@
 namespace bawk2
 
 priv fn expect_awk_output(src: str, stdin_data: str, want: str) needs { std.test.Asserts } {
-    let (rc, out, err) = vt_run_balanced(src, stdin_data, false, false)
-    assert err is .None
+    let (rc, out, err) = vt_run_balanced(src, stdin_data, false, false) err is .None
     assert rc == 0
     assert out == want
 }
