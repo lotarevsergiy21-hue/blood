@@ -200,3 +200,195 @@ test "LayerBand.place matches reference full-scan merge across varied finite rec
     assert cancel.boxes[15].max_rank == ui.engine.RANK_STROKE
 }
 
+// --- #2485: Tab skips decorative backdrops ---
+
+@derive(Copy)
+priv struct OverlayTabState {
+    priv last: u64 = 0
+    priv with_ok: bool = true
+}
+
+priv fn dialog_tab_draw(s: OverlayTabState, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.button("bg", "Behind", 55)
+        ui.kit.dialog(mut v, "d", true, "Title", .Dark, 99) { mut v =>
+            if s.with_ok {
+                v.button("ok", "OK", 7)
+            } else {
+                v.text("msg", "Read only", ui.StyleId.none())
+            }
+        }
+    }
+}
+
+priv fn drawer_tab_draw(_s: OverlayTabState, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.button("bg", "Behind", 55)
+        let spec = ui.kit.DrawerSpec { dismiss_on_scrim: true }
+        ui.kit.drawer(mut v, "drw", true, "Sheet", .Dark, spec, 99) { mut v =>
+            v.button("ok", "Apply", 7)
+        }
+    }
+}
+
+priv fn popover_tab_draw(_s: OverlayTabState, mut v: ui.View<u64>) {
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.button("bg", "Behind", 55)
+        let cfg = ui.kit.PopoverConfig { dismiss_on_outside: true }
+        ui.kit.popover(mut v, "pop", true, .Dark, cfg, 99) { mut v =>
+            v.button("ok", "Choose", 7)
+        }
+    }
+}
+
+priv fn decorative_subtree_draw(_s: OverlayTabState, mut v: ui.View<u64>) {
+    v.col("root", ui.Box.fill()) { mut v =>
+        v.col("ornament", ui.Box { h: .Fixed { pt: 40.0 } }) { mut v =>
+            v.decorative()
+            v.rect("inner", ui.Box { w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 30.0 } })
+            v.on_click(99)
+        }
+        v.button("real", "Real", 7)
+    }
+}
+
+priv fn overlay_tab_on(
+    mut s: OverlayTabState,
+    move msg: u64,
+    move cmds: ui.Cmds<u64>,
+) -> ui.Cmds<u64> {
+    s.last = msg
+    cmds
+}
+
+test "Tab and Shift+Tab in ui.kit.dialog skip backdrop and keep pointer dismissal (#2485)" {
+    let w = ui.Scene.open<u64>(64, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let s = OverlayTabState { with_ok: true }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, dialog_tab_draw)
+
+    let root = ui.key("root")
+    let backdrop = root.child("d").child("backdrop")
+    let ok = root.child("d").child("center").child("middle").child("panel").child("ok")
+    assert w.a11y.curr.find(backdrop) is .None
+
+    w.input_with(mut s, .Key { key: .Tab }, dialog_tab_draw, overlay_tab_on)
+    assert w.focused() == ok
+    w.input_with(mut s, .Key { key: .Enter }, dialog_tab_draw, overlay_tab_on)
+    assert s.last == 7
+
+    // Wrapping forward and backward never lands on the decorative backdrop.
+    w.input_with(mut s, .Key { key: .Tab }, dialog_tab_draw, overlay_tab_on)
+    assert w.focused() == ok
+    w.input_with(
+        mut s,
+        .Key { key: .Tab, mods: ui.Mods { shift: true } },
+        dialog_tab_draw,
+        overlay_tab_on,
+    )
+    assert w.focused() == ok
+
+    // Clicking the backdrop outside the centered panel still dismisses the dialog.
+    w.input_with(mut s, .Down { x: 10.0, y: 10.0 }, dialog_tab_draw, overlay_tab_on)
+    w.input_with(mut s, .Up { x: 10.0, y: 10.0 }, dialog_tab_draw, overlay_tab_on)
+    assert s.last == 99
+}
+
+test "Tab in a dialog with no interactive controls does not focus the backdrop (#2485)" {
+    let w = ui.Scene.open<u64>(64, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let s = OverlayTabState { with_ok: false }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, dialog_tab_draw)
+
+    w.input_with(mut s, .Key { key: .Tab }, dialog_tab_draw, overlay_tab_on)
+    assert w.focused().is_none()
+    w.input_with(mut s, .Key { key: .Enter }, dialog_tab_draw, overlay_tab_on)
+    assert s.last == 0
+}
+
+test "Tab in drawer, popover, and decorative subtrees skips decorative nodes (#2485)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    // Drawer skips backdrop on Tab and still dismisses on pointer click.
+    let wd = ui.Scene.open<u64>(64, 640.0, 480.0)
+    wd.prefer(.Instant)
+    let sd = OverlayTabState {}
+    let _ = wd.step_with(sd, mut sh, text, drawer_tab_draw)
+    wd.input_with(mut sd, .Key { key: .Tab }, drawer_tab_draw, overlay_tab_on)
+    wd.input_with(mut sd, .Key { key: .Enter }, drawer_tab_draw, overlay_tab_on)
+    assert sd.last == 7
+    wd.input_with(mut sd, .Down { x: 10.0, y: 10.0 }, drawer_tab_draw, overlay_tab_on)
+    wd.input_with(mut sd, .Up { x: 10.0, y: 10.0 }, drawer_tab_draw, overlay_tab_on)
+    assert sd.last == 99
+
+    // Popover skips backdrop on Tab and still dismisses on Activate.
+    let wp = ui.Scene.open<u64>(64, 640.0, 480.0)
+    wp.prefer(.Instant)
+    let sp = OverlayTabState {}
+    let _ = wp.step_with(sp, mut sh, text, popover_tab_draw)
+    wp.input_with(mut sp, .Key { key: .Tab }, popover_tab_draw, overlay_tab_on)
+    wp.input_with(mut sp, .Key { key: .Enter }, popover_tab_draw, overlay_tab_on)
+    assert sp.last == 7
+    let pop_backdrop = ui.key("root").child("pop").child("backdrop")
+    wp.input_with(mut sp, .Activate { id: pop_backdrop }, popover_tab_draw, overlay_tab_on)
+    assert sp.last == 99
+
+    // A clickable child inside a decorative container is also skipped by Tab.
+    let ws = ui.Scene.open<u64>(32, 320.0, 200.0)
+    ws.prefer(.Instant)
+    let ss = OverlayTabState {}
+    let _ = ws.step_with(ss, mut sh, text, decorative_subtree_draw)
+    ws.input_with(mut ss, .Key { key: .Tab }, decorative_subtree_draw, overlay_tab_on)
+    assert ws.focused() == ui.key("root").child("real")
+    ws.input_with(mut ss, .Key { key: .Enter }, decorative_subtree_draw, overlay_tab_on)
+    assert ss.last == 7
+}
+
+test "Routing.prepare drops decorative hits even when supplied out of order or duplicated (#2485)" {
+    let w = ui.Scene.open<u64>(64, 640.0, 480.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let s = OverlayTabState { with_ok: true }
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, dialog_tab_draw)
+
+    let root = ui.key("root")
+    let backdrop = root.child("d").child("backdrop")
+    let ok = root.child("d").child("center").child("middle").child("panel").child("ok")
+    let ok_hit = ui.engine.Hit {
+        id: ok
+        node: w.slab.v.decl.find(ok) ?? ui.NO_NODE
+        at: ui.Rect.new(120.0, 120.0, 80.0, 30.0)
+        kind: .Button
+        overlay: true
+        blocks: false
+        clip: ui.Rect.zero()
+        clip_radii: ui.CornerRadii.zero()
+    }
+    let bd_hit = ui.engine.Hit {
+        id: backdrop
+        node: w.slab.v.decl.find(backdrop) ?? ui.NO_NODE
+        at: ui.Rect.new(0.0, 0.0, 640.0, 480.0)
+        kind: .Button
+        overlay: true
+        blocks: false
+        clip: ui.Rect.zero()
+        clip_radii: ui.CornerRadii.zero()
+    }
+    let reordered: [ui.engine.Hit; 3] = [ok_hit, bd_hit, bd_hit]
+    assert w.routing.prepare(
+        mut w.latch,
+        w.members,
+        w.slab.v.decl,
+        w.slab.laid,
+        w.slab.shown,
+        reordered,
+        w.slab.v.fields.view_of(),
+        w.slab.v.field_stops.view_of(),
+    )
+    assert w.routing.staged.tabs.len() == 1
+    assert w.routing.staged.tabs[0].owner.key == ok.bits
+}
+

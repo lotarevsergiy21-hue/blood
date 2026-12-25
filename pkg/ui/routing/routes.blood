@@ -339,6 +339,40 @@ priv fn node_in_disabled_subtree(d: Decl, node: u64) -> bool {
     false
 }
 
+/// Preorder cursor tracking whether a hit falls inside any `View.decorative` subtree.
+/// Resets automatically when a direct caller of `Routing.prepare` supplies hits out of order.
+@derive(Copy)
+priv struct DecorativeCursor {
+    priv mark: u64 = 0
+    priv until: u64 = 0
+    priv last: u64 = 0
+}
+
+/// Returns `true` when `node` lies within a `View.decorative` subtree of `d` (O(1) amortized
+/// for preorder hits).
+@budget(max_heap_allocs: 0)
+priv fn DecorativeCursor.contains(mut c: DecorativeCursor, d: Decl, node: u64) -> bool {
+    let n = d.marks.len()
+    if n == 0 || node >= d.end.len() { return false }
+    if node < c.last {
+        c.mark = 0
+        c.until = 0
+    }
+    c.last = node
+    while c.mark < n && d.marks[c.mark].node.to_u64() <= node {
+        let mk = d.marks[c.mark]
+        if mk.decorative {
+            let start = mk.node.to_u64()
+            if start < d.end.len() {
+                let end = d.end[start].to_u64()
+                if end > c.until { c.until = end }
+            }
+        }
+        c.mark += 1
+    }
+    node < c.until
+}
+
 @budget(max_heap_allocs: 0)
 priv fn focused_offscreen_field(window: u64, m: Membership, d: Decl, shown: Shown,
     fields: [FieldBinding]) -> Option<ui.authority.FieldRoute> {
@@ -458,7 +492,16 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
     r.overlays.clear()
     r.backdrops.clear()
     let slide: u64 = 0u64
-    for h in hits { push_region(mut r, h, m, d, laid, shown, fields, stops, mut slide) }
+    let deco = DecorativeCursor {}
+    for h in hits {
+        let prev_tabs = r.staged.tabs.len()
+        push_region(mut r, h, m, d, laid, shown, fields, stops, mut slide)
+        if r.staged.tabs.len() > prev_tabs
+            && !d.marks.is_empty()
+            && deco.contains(d, h.node.to_u64()) {
+            r.staged.tabs.truncate(prev_tabs)
+        }
+    }
     // Reserve the maximum number of hover recipients outside pointer dispatch.
     r.hover_path.clear()
     r.published_path.clear()
