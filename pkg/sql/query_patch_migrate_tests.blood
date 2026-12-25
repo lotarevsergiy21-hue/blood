@@ -2899,3 +2899,140 @@ test "migrate keeps SQLite CREATE TRIGGER blocks intact including nested CASE EN
         assert execs[2u64] == pg_after
     }
 }
+
+test "migrate keeps PostgreSQL BEGIN ATOMIC routine bodies intact" {
+    let pg_fn = "CREATE FUNCTION add_order(p int) RETURNS int LANGUAGE sql BEGIN ATOMIC\n"
+        .concat("  INSERT INTO log VALUES ('a;b', p);\n")
+        .concat("  SELECT 1;\n")
+        .concat("END")
+    provide { RecDb(.Postgres) } {
+        RecCtl.push_rows(make_rows(["version", "checksum"], []))
+        let m = sql.Migration {
+            version: 1,
+            name: "pg_begin_atomic",
+            up: "${pg_fn};\nSELECT 2;\n",
+        }
+        assert sql.migrate([m])? == 1
+        let execs = rec_tx_execs(RecCtl.calls().view_of())
+        assert execs.len() == 3
+        assert execs[0] == pg_fn
+        assert execs[1] == "SELECT 2"
+    }
+
+    let pg_case = "CREATE OR REPLACE FUNCTION f_case(x int) RETURNS int LANGUAGE sql\n"
+        .concat("BEGIN ATOMIC\n")
+        .concat("  SELECT CASE WHEN x > 0 THEN (CASE WHEN x > 1 THEN 2 ELSE 1 END) ELSE 0 END;\n")
+        .concat("  SELECT CASE WHEN x = 0 THEN 10 ELSE 20 END;\n")
+        .concat("  SELECT 1. + CASE WHEN true THEN 2 ELSE 3 END;\n")
+        .concat("END")
+    let pg_proc = "create /* c */ or replace procedure public.p_log(x int)\n"
+        .concat("language sql begin -- gap\n atomic\n")
+        .concat("  SELECT t.end, (t).end, t.case, t.begin, \"end\", 'END;', $$END;$$;\n")
+        .concat("  SELECT 1 AS end, 2 AS begin, 3 AS case, E'END\\';';\n")
+        .concat("  SELECT a[1:CASE WHEN true THEN 2 ELSE 1 END];\n")
+        .concat("  SELECT @CASE WHEN x < 0 THEN -1 ELSE 1 END;\n")
+        .concat("  /* outer /* END; */ END; */\n")
+        .concat("  -- END;\n")
+        .concat("  CALL helper(x);\n")
+        .concat("END LANGUAGE sql")
+    let pg_tbl_ret = "CREATE FUNCTION f_tbl() RETURNS TABLE (begin int, atomic int) "
+        .concat("LANGUAGE sql BEGIN ATOMIC\n  SELECT 1, 2;\nEND")
+    let pg_qual_ret = "CREATE FUNCTION f_q() RETURNS s.begin "
+        .concat("LANGUAGE sql BEGIN ATOMIC\n  SELECT 1;\nEND")
+    let pg_nested = "CREATE FUNCTION outer_f() RETURNS void LANGUAGE sql BEGIN ATOMIC\n"
+        .concat("  CREATE FUNCTION inner_f() RETURNS int LANGUAGE sql BEGIN ATOMIC\n")
+        .concat("    SELECT 1;\n")
+        .concat("  END;\n")
+        .concat("  SELECT inner_f();\n")
+        .concat("END")
+    let pg_str = "CREATE FUNCTION s_fn() RETURNS int LANGUAGE sql AS 'SELECT 1'"
+    let pg_tbl = "CREATE TABLE t_kw (begin int, atomic int, end_col int)"
+    provide { RecDb(.Postgres) } {
+        RecCtl.push_rows(make_rows(["version", "checksum"], []))
+        let up = "${pg_case};\n${pg_proc};\n${pg_nested};\n${pg_tbl_ret};\n"
+            .concat("${pg_qual_ret};\n${pg_str};\n${pg_tbl};")
+        let m = sql.Migration { version: 1, name: "pg_routine_variants", up }
+        assert sql.migrate([m])? == 1
+        let execs = rec_tx_execs(RecCtl.calls().view_of())
+        assert execs.len() == 8
+        assert execs[0] == pg_case
+        assert execs[1] == pg_proc
+        assert execs[2] == pg_nested
+        assert execs[3] == pg_tbl_ret
+        assert execs[4] == pg_qual_ret
+        assert execs[5] == pg_str
+        assert execs[6] == pg_tbl
+    }
+
+    // Bare BEGIN, unreserved `begin` names, empty BEGIN ATOMIC END, and stray END/COMMIT
+    // must still split and fail transaction-control preflight.
+    let bad_pg: [str; 14] = [
+        "BEGIN; SELECT 1;",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql BEGIN ATOMIC END; COMMIT;",
+        "CREATE FUNCTION begin() RETURNS int LANGUAGE sql AS 'SELECT 1'; COMMIT;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN; COMMIT;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = begin, atomic; COMMIT;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN CASE WHEN true THEN 1 END; COMMIT;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; END;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; COMMIT;",
+        "CREATE FUNCTION f(begin int) RETURNS int BEGIN ATOMIC SELECT begin atomic; END; COMMIT;",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1 FROM begin atomic; END; COMMIT;",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1 case; END; COMMIT;",
+        "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC BEGIN ATOMIC SELECT 1; END; COMMIT;",
+        "CREATE FUNCTION f() RETURNS int AS 'SELECT 1' BEGIN ATOMIC SELECT 1; COMMIT;",
+        "CREATE FUNCTION f() RETURNS void BEGIN ATOMIC "
+            .concat("CREATE FUNCTION g() RETURNS int; END; COMMIT;"),
+    ]
+    provide { RecDb(.Postgres) } {
+        for i in 0..bad_pg.len() {
+            let m = sql.Migration { version: 1, name: "bad_pg", up: bad_pg[i].clone() }
+            assert (try sql.migrate([m])).err() == .Some(sql.Error.Usage)
+        }
+        assert_only_dialect_calls(RecCtl.calls().view_of(), 14)
+    }
+
+    // Lexical preflight checks still fire inside BEGIN ATOMIC bodies.
+    provide { RecDb(.Postgres) } {
+        let m_bom = sql.Migration {
+            version: 1,
+            name: "pg_bom",
+            up: "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN\u{FEFF} ATOMIC SELECT 1; END;",
+        }
+        assert (try sql.migrate([m_bom])).err() == .Some(sql.Error.Usage)
+        let m_cr = sql.Migration {
+            version: 1,
+            name: "pg_cr",
+            up: "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC -- bad\r SELECT 1; END;",
+        }
+        assert (try sql.migrate([m_cr])).err() == .Some(sql.Error.Usage)
+        let m_str = sql.Migration {
+            version: 1,
+            name: "pg_str",
+            up: "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 'oops; END;",
+        }
+        assert (try sql.migrate([m_str])).err() is .Some(sql.Error.Syntax)
+        assert_only_dialect_calls(RecCtl.calls().view_of(), 3)
+    }
+
+    // Unterminated BEGIN ATOMIC stays one statement; DuckDB does not enter PG routine mode.
+    provide { RecDb(.Postgres) } {
+        RecCtl.push_rows(make_rows(["version", "checksum"], []))
+        let raw = "CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1;"
+        let m = sql.Migration { version: 1, name: "pg_unterm", up: raw.clone() }
+        assert sql.migrate([m])? == 1
+        let execs = rec_tx_execs(RecCtl.calls().view_of())
+        assert execs.len() == 2
+        assert execs[0] == raw
+    }
+    let other_dialects: [sql.Dialect; 2] = [.Duckdb, .Sqlite]
+    for d in other_dialects {
+        provide { RecDb(d) } {
+            let m = sql.Migration {
+                version: 1,
+                name: "other_split",
+                up: "CREATE OR REPLACE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END;",
+            }
+            assert (try sql.migrate([m])).err() == .Some(sql.Error.Usage)
+        }
+    }
+}

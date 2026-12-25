@@ -117,11 +117,37 @@ priv fn reject_txn_control(stmt: str, syn: SpanSyntax) fails { Error } {
 }
 
 @derive(Copy)
+priv struct PgHeader {
+    priv saw_params: bool,
+    priv skip_kw: bool,
+    priv after_begin: bool,
+}
+
+@derive(Copy)
+priv enum PgHeaderStep {
+    Stay(PgHeader),
+    EnterBody,
+    LeaveHeader,
+}
+
+@derive(Copy)
+priv enum PgBodyPhase {
+    StmtStart,
+    AfterCreate,
+    AfterCreateOr,
+    AfterCreateOrReplace,
+    NestedHeader(PgHeader),
+    MidStmt,
+}
+
+@derive(Copy)
 priv enum SplitMode {
     Normal,
     StmtStart,
     AfterCreate,
     AfterCreateTemp,
+    AfterCreateOr,
+    AfterCreateOrReplace,
     TriggerHeader {
         saw_on: bool,
         saw_on_target: bool,
@@ -132,10 +158,59 @@ priv enum SplitMode {
     TriggerBody {
         stmt_boundary: bool,
     },
+    PgRoutineHeader {
+        paren: u64,
+        header: PgHeader,
+    },
+    PgRoutineBody {
+        depth: u64,
+        paren: u64,
+        phase: PgBodyPhase,
+    },
 }
 
 priv fn initial_split_mode(dialect: Dialect) -> SplitMode {
-    if dialect is .Sqlite { .StmtStart } else { .Normal }
+    if dialect is .Sqlite || dialect is .Postgres { .StmtStart } else { .Normal }
+}
+
+priv fn pg_header_start() -> PgHeader {
+    PgHeader { saw_params: false, skip_kw: false, after_begin: false }
+}
+
+priv fn pg_header_clear(h: PgHeader) -> PgHeader {
+    PgHeader { saw_params: h.saw_params, skip_kw: false, after_begin: false }
+}
+
+priv fn step_pg_header_word(paren: u64, h: PgHeader, word: view str) -> PgHeaderStep {
+    if h.skip_kw || paren > 0 || !h.saw_params {
+        .Stay(pg_header_clear(h))
+    } else if h.after_begin && is_kw(word, "ATOMIC") {
+        .EnterBody
+    } else if is_kw(word, "AS") {
+        // AS is a reserved keyword introducing a string/object-file body, not BEGIN ATOMIC.
+        .LeaveHeader
+    } else if is_kw(word, "BEGIN") {
+        .Stay(PgHeader { saw_params: h.saw_params, skip_kw: false, after_begin: true })
+    } else {
+        .Stay(pg_header_clear(h))
+    }
+}
+
+priv fn step_pg_header_punct(paren: u64, h: PgHeader, b: u8) -> (u64, PgHeader) {
+    let next_paren = step_paren(paren, b)
+    let saw_params = h.saw_params || (b == ')' && paren == 1)
+    let skip_kw = b == '.' && next_paren == 0
+    (next_paren, PgHeader { saw_params, skip_kw, after_begin: false })
+}
+
+@inline
+priv fn is_kw(word: view str, target: str) -> bool {
+    std.text.eq_ignore_ascii_case(word, target)
+}
+
+@inline
+priv fn step_paren(paren: u64, b: u8) -> u64 {
+    if b == '(' { paren + 1 } else if b == ')' && paren > 0 { paren - 1 } else { paren }
 }
 
 priv fn trigger_header_start() -> SplitMode {
@@ -194,25 +269,33 @@ priv fn skip_sqlite_number(bs: [u8], start: u64, n: u64) -> u64 {
     i
 }
 
-priv fn advance_trigger_word(mode: SplitMode, word: view str) -> SplitMode {
+priv fn advance_trigger_word(mode: SplitMode, word: view str, dialect: Dialect) -> SplitMode {
     match mode {
         .Normal => .Normal,
-        .StmtStart => if std.text.eq_ignore_ascii_case(word, "CREATE") {
-            .AfterCreate
+        .StmtStart => if is_kw(word, "CREATE") { .AfterCreate } else { .Normal },
+        .AfterCreate => if dialect is .Sqlite {
+            if is_kw(word, "TRIGGER") {
+                trigger_header_start()
+            } else if is_kw(word, "TEMP") || is_kw(word, "TEMPORARY") {
+                .AfterCreateTemp
+            } else {
+                .Normal
+            }
+        } else if dialect is .Postgres {
+            if is_kw(word, "FUNCTION") || is_kw(word, "PROCEDURE") {
+                .PgRoutineHeader { paren: 0, header: pg_header_start() }
+            } else if is_kw(word, "OR") {
+                .AfterCreateOr
+            } else {
+                .Normal
+            }
         } else {
             .Normal
         },
-        .AfterCreate => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
-            trigger_header_start()
-        } else if std.text.eq_ignore_ascii_case(word, "TEMP")
-            || std.text.eq_ignore_ascii_case(word, "TEMPORARY")
-        {
-            .AfterCreateTemp
-        } else {
-            .Normal
-        },
-        .AfterCreateTemp => if std.text.eq_ignore_ascii_case(word, "TRIGGER") {
-            trigger_header_start()
+        .AfterCreateTemp => if is_kw(word, "TRIGGER") { trigger_header_start() } else { .Normal },
+        .AfterCreateOr => if is_kw(word, "REPLACE") { .AfterCreateOrReplace } else { .Normal },
+        .AfterCreateOrReplace => if is_kw(word, "FUNCTION") || is_kw(word, "PROCEDURE") {
+            .PgRoutineHeader { paren: 0, header: pg_header_start() }
         } else {
             .Normal
         },
@@ -220,26 +303,75 @@ priv fn advance_trigger_word(mode: SplitMode, word: view str) -> SplitMode {
             if after_dot {
                 .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot: false }
             } else if !saw_on {
-                let is_on: bool = paren == 0u64 && std.text.eq_ignore_ascii_case(word, "ON")
-                .TriggerHeader { saw_on: is_on, saw_on_target: false, paren, case_depth, after_dot: false }
+                let is_on = paren == 0 && is_kw(word, "ON")
+                .TriggerHeader {
+                    saw_on: is_on, saw_on_target: false, paren, case_depth, after_dot: false,
+                }
             } else if !saw_on_target {
-                .TriggerHeader { saw_on: true, saw_on_target: true, paren, case_depth, after_dot: false }
-            } else if std.text.eq_ignore_ascii_case(word, "CASE") {
-                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth + 1u64, after_dot: false }
-            } else if std.text.eq_ignore_ascii_case(word, "END") && case_depth > 0u64 {
-                .TriggerHeader { saw_on, saw_on_target, paren, case_depth: case_depth - 1u64, after_dot: false }
-            } else if paren == 0u64 && case_depth == 0u64 && std.text.eq_ignore_ascii_case(word, "BEGIN") {
+                .TriggerHeader {
+                    saw_on: true, saw_on_target: true, paren, case_depth, after_dot: false,
+                }
+            } else if is_kw(word, "CASE") {
+                .TriggerHeader {
+                    saw_on, saw_on_target, paren, case_depth: case_depth + 1, after_dot: false,
+                }
+            } else if is_kw(word, "END") && case_depth > 0 {
+                .TriggerHeader {
+                    saw_on, saw_on_target, paren, case_depth: case_depth - 1, after_dot: false,
+                }
+            } else if paren == 0 && case_depth == 0 && is_kw(word, "BEGIN") {
                 .TriggerBody { stmt_boundary: true }
             } else {
                 .TriggerHeader { saw_on, saw_on_target, paren, case_depth, after_dot: false }
             }
         },
         .TriggerBody { stmt_boundary } => {
-            if stmt_boundary && std.text.eq_ignore_ascii_case(word, "END") {
+            if stmt_boundary && is_kw(word, "END") {
                 .Normal
             } else {
                 .TriggerBody { stmt_boundary: false }
             }
+        },
+        .PgRoutineHeader { paren, header } => match step_pg_header_word(paren, header, word) {
+            .Stay(next) => .PgRoutineHeader { paren, header: next },
+            .EnterBody => .PgRoutineBody { depth: 1, paren: 0, phase: .StmtStart },
+            .LeaveHeader => .Normal,
+        },
+        .PgRoutineBody { depth, paren, phase } => match phase {
+            .StmtStart => if is_kw(word, "END") {
+                if depth <= 1 {
+                    .Normal
+                } else {
+                    .PgRoutineBody { depth: depth - 1, paren: 0, phase: .MidStmt }
+                }
+            } else if is_kw(word, "CREATE") {
+                .PgRoutineBody { depth, paren: 0, phase: .AfterCreate }
+            } else {
+                .PgRoutineBody { depth, paren: 0, phase: .MidStmt }
+            },
+            .AfterCreate => if is_kw(word, "FUNCTION") || is_kw(word, "PROCEDURE") {
+                .PgRoutineBody { depth, paren: 0, phase: .NestedHeader(pg_header_start()) }
+            } else if is_kw(word, "OR") {
+                .PgRoutineBody { depth, paren: 0, phase: .AfterCreateOr }
+            } else {
+                .PgRoutineBody { depth, paren: 0, phase: .MidStmt }
+            },
+            .AfterCreateOr => if is_kw(word, "REPLACE") {
+                .PgRoutineBody { depth, paren: 0, phase: .AfterCreateOrReplace }
+            } else {
+                .PgRoutineBody { depth, paren: 0, phase: .MidStmt }
+            },
+            .AfterCreateOrReplace => if is_kw(word, "FUNCTION") || is_kw(word, "PROCEDURE") {
+                .PgRoutineBody { depth, paren: 0, phase: .NestedHeader(pg_header_start()) }
+            } else {
+                .PgRoutineBody { depth, paren: 0, phase: .MidStmt }
+            },
+            .NestedHeader(header) => match step_pg_header_word(paren, header, word) {
+                .Stay(next) => .PgRoutineBody { depth, paren, phase: .NestedHeader(next) },
+                .EnterBody => .PgRoutineBody { depth: depth + 1, paren: 0, phase: .StmtStart },
+                .LeaveHeader => .PgRoutineBody { depth, paren: 0, phase: .MidStmt },
+            },
+            .MidStmt => .PgRoutineBody { depth, paren: 0, phase: .MidStmt },
         },
     }
 }
@@ -255,7 +387,16 @@ priv fn advance_trigger_quote(mode: SplitMode) -> SplitMode {
                 after_dot: false,
             }
         },
-        .TriggerBody { .. } => .TriggerBody { stmt_boundary: false },
+        .TriggerBody => .TriggerBody { stmt_boundary: false },
+        .PgRoutineHeader { paren, header } => {
+            .PgRoutineHeader { paren, header: pg_header_clear(header) }
+        },
+        .PgRoutineBody { depth, paren, phase } => match phase {
+            .NestedHeader(header) => {
+                .PgRoutineBody { depth, paren, phase: .NestedHeader(pg_header_clear(header)) }
+            },
+            _ => .PgRoutineBody { depth, paren: 0, phase: .MidStmt },
+        },
         _ => .Normal,
     }
 }
@@ -263,22 +404,26 @@ priv fn advance_trigger_quote(mode: SplitMode) -> SplitMode {
 priv fn advance_trigger_punct(mode: SplitMode, b: u8) -> SplitMode {
     match mode {
         .TriggerHeader { saw_on, saw_on_target, paren, case_depth, .. } => {
-            let next_paren: u64 = if b == 40u8 {
-                paren + 1u64
-            } else if b == 41u8 && paren > 0u64 {
-                paren - 1u64
-            } else {
-                paren
-            }
             .TriggerHeader {
                 saw_on,
                 saw_on_target,
-                paren: next_paren,
+                paren: step_paren(paren, b),
                 case_depth,
-                after_dot: b == 46u8,
+                after_dot: b == '.',
             }
         },
-        .TriggerBody { .. } => .TriggerBody { stmt_boundary: false },
+        .TriggerBody => .TriggerBody { stmt_boundary: false },
+        .PgRoutineHeader { paren, header } => {
+            let (next_paren, next_header) = step_pg_header_punct(paren, header, b)
+            .PgRoutineHeader { paren: next_paren, header: next_header }
+        },
+        .PgRoutineBody { depth, paren, phase } => match phase {
+            .NestedHeader(header) => {
+                let (next_paren, next_header) = step_pg_header_punct(paren, header, b)
+                .PgRoutineBody { depth, paren: next_paren, phase: .NestedHeader(next_header) }
+            },
+            _ => .PgRoutineBody { depth, paren: 0, phase: .MidStmt },
+        },
         _ => .Normal,
     }
 }
@@ -286,9 +431,13 @@ priv fn advance_trigger_punct(mode: SplitMode, b: u8) -> SplitMode {
 /// Split `script` on top-level `;` outside dialect-specific lexical spans: `'...'` (including
 /// PostgreSQL/DuckDB `E'...'` backslash escapes), `"..."`, `--` line comments, and `/* ... */`
 /// block comments; PostgreSQL/DuckDB add nested block comments and `$tag$...$tag$` dollar-quoted
-/// literals, while SQLite adds backticks, `[...]` identifiers, and compound
-/// `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END;` blocks (tracking `CASE ... END` in
-/// `WHEN` clauses and closing the trigger body on a statement-boundary `END` after `BEGIN` or
+/// literals. PostgreSQL also keeps `CREATE [OR REPLACE] FUNCTION|PROCEDURE ... BEGIN ATOMIC ...`
+/// `END` bodies intact (every statement inside `BEGIN ATOMIC` ends with `;`, so `END` closes a
+/// block only at a statement boundary and only nested `CREATE [OR REPLACE] FUNCTION|PROCEDURE`
+/// `BEGIN ATOMIC` headers increment nesting depth), while SQLite adds backticks, `[...]`
+/// identifiers, and
+/// compound `CREATE [TEMP|TEMPORARY] TRIGGER ... BEGIN ...; END;` blocks (tracking `CASE ... END`
+/// in `WHEN` clauses and closing the trigger body on a statement-boundary `END` after `BEGIN` or
 /// `;`). Assumes default server string modes (PostgreSQL/DuckDB
 /// `standard_conforming_strings = on`, matching `lex.blood`). Leading UTF-8 BOMs are stripped;
 /// unquoted mid-statement BOMs and bare `\r` (not `\r\n`) inside `--` line comments fail with
@@ -315,9 +464,14 @@ priv fn split_sql_statements(script: str, syn: SpanSyntax, dialect: Dialect) -> 
             continue
         }
         if b == 59u8 {
-            if mode is .TriggerBody { .. } {
+            if mode is .TriggerBody {
                 mode = .TriggerBody { stmt_boundary: true }
-                i += 1u64
+                i += 1
+                continue
+            }
+            if mode is .PgRoutineBody { depth, .. } {
+                mode = .PgRoutineBody { depth, paren: 0, phase: .StmtStart }
+                i += 1
                 continue
             }
             if has_code {
@@ -364,7 +518,8 @@ priv fn split_sql_statements(script: str, syn: SpanSyntax, dialect: Dialect) -> 
             }
         }
         has_code = true
-        if (b == 58u8 || b == 64u8 || b == 36u8)
+        if dialect is .Sqlite
+            && (b == 58u8 || b == 64u8 || b == 36u8)
             && i + 1u64 < n
             && is_sql_ident_continue(bs[i + 1u64])
             && !(bs[i + 1u64] == 239u8 && is_utf8_bom_at(script, i + 1u64))
@@ -374,7 +529,7 @@ priv fn split_sql_statements(script: str, syn: SpanSyntax, dialect: Dialect) -> 
         } else if is_sql_ident_start(b) {
             let start: u64 = i
             i = skip_sqlite_ident_tail(script, bs, i + 1u64, n)
-            mode = advance_trigger_word(mode, script[start..i])
+            mode = advance_trigger_word(mode, script[start..i], dialect)
         } else if std.text.is_ascii_digit(b) || (b == 46u8 && i + 1u64 < n && std.text.is_ascii_digit(bs[i + 1u64])) {
             i = skip_sqlite_number(bs, i, n)
             mode = advance_trigger_punct(mode, 0u8)
