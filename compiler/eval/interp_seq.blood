@@ -204,7 +204,9 @@ priv fn str_push_plan(f: EvalFrame, cur_len: u64, cur_cap: u64, tail_len: u64, r
         fail eval_trap(f, .ArenaOutOfMemory)
     }
     let w = cur_len + tail_len
-    if w <= cur_cap { return (cur_cap, Spend { host_bytes: if root_only { 0 } else { w }, native_allocs: 0 }) }
+    if cur_cap != std.rt.STR_CAP_BORROWED && w <= cur_cap {
+        return (cur_cap, Spend { host_bytes: if root_only { 0 } else { w }, native_allocs: 0 })
+    }
     str_owned_plan(w)
 }
 

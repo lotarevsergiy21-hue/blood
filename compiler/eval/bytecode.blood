@@ -559,7 +559,14 @@ priv fn bc_inst(mut bc: ByteCode, m: compiler.BirModule, fn_: compiler.BirFuncti
         // One guarded arm, not one per projection count: the checker refuses a guarded or-pattern
         // falling through to another arm that binds the same variant (W4 known gap, w4-notes.md).
         compiler.BirOp.LoadPlace { dst, place } | compiler.BirOp.LendPlace { dst, place } if place.projections.len() <= 1 && bc_fits(dst, nr) && bc_fits(place.root, ns) => {
-            if op is compiler.BirOp.LoadPlace && own is Option.Some(compiler.OwnershipOp.Copy { .. }) && bc_reg_clone_mask(mut bc, m, fn_.reg_types, dst) != 0u8 {
+            let view_str_load = op is .LoadPlace
+                && eval_ty_is_str(m, fn_.reg_types[dst.to_u64()])
+                && eval_fn_place_is_view_str(m, fn_, place)
+            if view_str_load || (
+                op is .LoadPlace
+                && own is .Some(.Copy)
+                && bc_reg_clone_mask(mut bc, m, fn_.reg_types, dst) != 0
+            ) {
                 BC_SLOW
             } else if place.projections.len() == 0 { bc_word(BC_LOAD, 0, dst, place.root, 0) } else {
                 match place.projections[0] { compiler.BirProj.Field { field_idx, .. } if field_idx <= BC_FIELD => bc_word(BC_LOAD_FIELD, 0, dst, place.root, field_idx.to_u32()), _ => BC_SLOW }

@@ -2463,3 +2463,272 @@ test "heap_buf_truncate bytes copy-out bills kept_cap exceeding 8 * len" {
     assert c3_ok.bytes == 32u64 && heap_cap(h3, cut3)? is Option.Some(cap3) && cap3 == 8u64
     assert interp_whole(h3, cut3)? == [10, 20, 30] && interp_whole(h3, Val.Cell { id: o3 })? == [10, 20, 30]
 }
+@derive(Copy)
+priv enum ViewStrCallKind { DirectStr, ViewByValue, ViewByPlace, ViewClosure }
+
+priv fn view_str_budget_module(
+    len: u64,
+    kind: ViewStrCallKind,
+    limit: u64,
+) -> compiler.BirModule {
+    // `interp_module` seeds 0 = u64, 1 = bool, 2 = buf<u64>; add 3 = str, 4 = view str, 5 = fn.
+    let read = compiler.ParamConvention.Read
+    let copy_own = Option.Some(compiler.OwnershipOp.Copy {
+        dst: 0,
+        access: compiler.BirMem.Root { at: interp_root(0) },
+    })
+    let is_closure = kind is .ViewClosure
+    let callee_slots: Vec<compiler.BirSlot> = if is_closure {
+        [interp_slot(0, 3), interp_slot(1, 0)]
+    } else {
+        [interp_slot(0, 3)]
+    }
+    let callee_params: Vec<compiler.BirParam> = if is_closure {
+        [
+            compiler.BirParam { name: "x", slot: 0, ty: 3, convention: read },
+            compiler.BirParam { name: "cap", slot: 1, ty: 0, convention: read },
+        ]
+    } else {
+        [compiler.BirParam { name: "x", slot: 0, ty: 3, convention: read }]
+    }
+    let callee_insts: Vec<compiler.BirInst> = [
+        compiler.BirInst {
+            op: .LoadPlace { dst: 0, place: interp_root(0) },
+            ownership: copy_own,
+            origin: .None,
+            body_start: 0,
+            body_len: 0,
+        },
+        compiler.BirInst {
+            op: .StrLen { dst: 1, src: 0 },
+            origin: .None,
+            body_start: 0,
+            body_len: 0,
+        },
+    ]
+    let callee = interp_function(
+        1,
+        [compiler.BirBlock {
+            id: 0,
+            label: "entry",
+            insts: callee_insts,
+            term: interp_ret(1),
+            loop_origin: .None,
+        }],
+        [3, 0],
+        callee_slots,
+        callee_params,
+    )
+    callee.function.return_type = 0
+    callee.function.budget = .Some(compiler.BirBudget {
+        max_buffer_copies: .None,
+        max_heap_allocs: .Some(limit),
+        max_steps: .None,
+    })
+
+    let caller_ops: Vec<compiler.BirOp> = [
+        .StrConst { dst: 0, value: std.text.repeat("x", len) },
+        interp_u(1, 0),
+        interp_u(2, len),
+        .StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: .Checked },
+    ]
+    let arg: compiler.BirCallArg = match kind {
+        .DirectStr => .ByValue { reg: 0, convention: read }
+        .ViewByValue | .ViewClosure => .ByValue { reg: 3, convention: read }
+        .ViewByPlace => {
+            caller_ops.push(.StorePlace { place: interp_root(0), src: 3 })
+            .ByPlace { place: interp_root(0), convention: read }
+        }
+    }
+    if is_closure {
+        caller_ops.push(.MakeFn { dst: 5, code: 1, captures: [1] })
+        caller_ops.push(.CallFn { dst: 4, callee: 5, args: [arg] })
+    } else {
+        caller_ops.push(.Call { dst: 4, callee: 1, args: [arg] })
+    }
+    let caller = interp_function(
+        0,
+        [interp_block(0, caller_ops, interp_ret(4))],
+        [3, 0, 0, 4, 0, 5],
+        [interp_slot(0, 4)],
+        [],
+    )
+    let m = interp_module([caller, callee])
+    m.types.push(.Str)
+    m.types.push(.View(3))
+    m.types.push(.Closure { params: [compiler.BirFnParam { ty: 3, convention: read }], ret: 0 })
+    m.refs = [interp_callee("demo.caller"), interp_callee("demo.clone_len")]
+    m
+}
+
+priv fn view_str_load_module(len: u64, limit: u64) -> compiler.BirModule {
+    let copy_own = Option.Some(compiler.OwnershipOp.CopyReg {
+        dst: 5,
+        src: .Acquire { reg: 4 },
+    })
+    let blk = interp_block(
+        0,
+        [
+            .StrConst { dst: 0, value: std.text.repeat("x", len) },
+            interp_u(1, 0),
+            interp_u(2, len),
+            .StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: .Checked },
+            .StorePlace { place: interp_root(0), src: 3 },
+            .LoadPlace { dst: 4, place: interp_root(0) },
+            .Copy { dst: 5, src: 4 },
+            .StrLen { dst: 6, src: 5 },
+        ],
+        interp_ret(6),
+    )
+    blk.insts[6].ownership = copy_own
+    let f = interp_function(0, [blk], [3, 0, 0, 4, 3, 3, 0], [interp_slot(0, 4)], [])
+    f.function.budget = .Some(compiler.BirBudget {
+        max_buffer_copies: .None,
+        max_heap_allocs: .Some(limit),
+        max_steps: .None,
+    })
+    let m = interp_module([f])
+    m.types.push(.Str)
+    m.types.push(.View(3))
+    m
+}
+
+test "view str widened to read str charges heap alloc past SSO_MAX_LEN on clone" {
+    let kinds: [ViewStrCallKind; 3] = [.ViewByValue, .ViewByPlace, .ViewClosure]
+    for len in [24u64, 32u64] {
+        for kind in kinds {
+            let m0 = view_str_budget_module(len, kind, 0)
+            let h0 = heap_new()
+            let trapped = try {
+                let _ = run(m0, 0, [], mut h0, Budget { max_steps: 256 })?
+                false
+            } catch {
+                Trap { kind: tk, .. } => tk is .HeapBudgetExceeded
+                Gap => false
+            }
+            assert trapped
+            let tr0 = eval_trace(m0, 0, [], Budget { max_steps: 256 }, .None)
+            assert tr0 is .Trap { trap, .. } && trap.kind is .HeapBudgetExceeded
+
+            let m1 = view_str_budget_module(len, kind, 1)
+            let h1 = heap_new()
+            assert eval_bits(run(m1, 0, [], mut h1, Budget { max_steps: 256 })?)? == len
+            assert eval_trace(m1, 0, [], Budget { max_steps: 256 }, .None) is .Ok
+        }
+    }
+
+    let m_sso = view_str_budget_module(compiler.SSO_MAX_LEN, .ViewByValue, 0)
+    let h_sso = heap_new()
+    let sso_len = compiler.SSO_MAX_LEN
+    assert eval_bits(run(m_sso, 0, [], mut h_sso, Budget { max_steps: 256 })?)? == sso_len
+
+    let m_lit = view_str_budget_module(32, .DirectStr, 0)
+    let h_lit = heap_new()
+    assert eval_bits(run(m_lit, 0, [], mut h_lit, Budget { max_steps: 256 })?)? == 32
+}
+
+test "LoadPlace widening view str slot to str stages STR_CAP_BORROWED on both lanes" {
+    let m0 = view_str_load_module(32, 0)
+    let h0 = heap_new()
+    let trapped = try {
+        let _ = run(m0, 0, [], mut h0, Budget { max_steps: 256 })?
+        false
+    } catch {
+        Trap { kind, .. } => kind is .HeapBudgetExceeded
+        Gap => false
+    }
+    assert trapped
+    let tr0 = eval_trace(m0, 0, [], Budget { max_steps: 256 }, .None)
+    assert tr0 is .Trap { trap, .. } && trap.kind is .HeapBudgetExceeded
+
+    let m1 = view_str_load_module(32, 1)
+    let h1 = heap_new()
+    assert eval_bits(run(m1, 0, [], mut h1, Budget { max_steps: 256 })?)? == 32
+
+    let (next_cap, spend) = str_push_plan(t_frame(), 32, std.rt.STR_CAP_BORROWED, 1, true)?
+    assert next_cap != std.rt.STR_CAP_BORROWED
+    assert spend.native_allocs == 1
+}
+@derive(Copy)
+priv enum ViewStrLoadShape { CopyWhole, FieldProj, DerefProj }
+
+priv fn view_str_load_shape_module(
+    shape: ViewStrLoadShape,
+    len: u64,
+    limit: u64,
+) -> compiler.BirModule {
+    // `interp_module` seeds 0 = u64, 1 = bool, 2 = buf<u64>; add 3 = str, 4 = view str, 5 = Wrap.
+    let copy_load = Option.Some(compiler.OwnershipOp.Copy {
+        dst: 4,
+        access: compiler.BirMem.Root { at: interp_root(0) },
+    })
+    let ops: Vec<compiler.BirOp> = [
+        .StrConst { dst: 0, value: std.text.repeat("x", len) },
+        interp_u(1, 0),
+        interp_u(2, len),
+        .StrSlice { dst: 3, src: 0, start: 1, end: 2, bounds: .Checked },
+    ]
+    let (slot_ty, place): (u32, compiler.BirPlace) = match shape {
+        .CopyWhole => {
+            ops.push(.StorePlace { place: interp_root(0), src: 3 })
+            (4, interp_root(0))
+        }
+        .FieldProj => {
+            ops.push(.MakeStruct { dst: 5, struct_hash: 1, fields: [3] })
+            ops.push(.StorePlace { place: interp_root(0), src: 5 })
+            let fp = compiler.BirPlace {
+                root: 0,
+                projections: [.Field { field_idx: 0, field_ty: 4 }],
+            }
+            (5, fp)
+        }
+        .DerefProj => {
+            ops.push(.StorePlace { place: interp_root(0), src: 3 })
+            let dp = compiler.BirPlace {
+                root: 0,
+                projections: [.Deref { elem_ty: 3, mutable: false }],
+            }
+            (4, dp)
+        }
+    }
+    let load_ip = ops.len()
+    ops.push(.LoadPlace { dst: 4, place })
+    ops.push(.StrLen { dst: 6, src: 4 })
+    let blk = interp_block(0, ops, interp_ret(6))
+    blk.insts[load_ip].ownership = copy_load
+    let f = interp_function(0, [blk], [3, 0, 0, 4, 3, 5, 0], [interp_slot(0, slot_ty)], [])
+    f.function.budget = .Some(compiler.BirBudget {
+        max_buffer_copies: .None,
+        max_heap_allocs: .Some(limit),
+        max_steps: .None,
+    })
+    let m = interp_module([f])
+    m.types.push(.Str)
+    m.types.push(.View(3))
+    m.types.push(.Struct(1))
+    m.structs.push(compiler.BirStructDef {
+        def: 1,
+        fields: [compiler.BirField { name: "v", ty: 4 }],
+        field_ranges: [.None],
+    })
+    m
+}
+
+test "LoadPlace widening view str covers direct Copy, Field, and Deref projections" {
+    let shapes: [ViewStrLoadShape; 3] = [.CopyWhole, .FieldProj, .DerefProj]
+    for shape in shapes {
+        let m0 = view_str_load_shape_module(shape, 32, 0)
+        let h0 = heap_new()
+        let trapped = try {
+            let _ = run(m0, 0, [], mut h0, Budget { max_steps: 256 })?
+            false
+        } catch {
+            Trap { kind, .. } => kind is .HeapBudgetExceeded
+            Gap => false
+        }
+        assert trapped
+        let m1 = view_str_load_shape_module(shape, 32, 1)
+        let h1 = heap_new()
+        assert eval_bits(run(m1, 0, [], mut h1, Budget { max_steps: 256 })?)? == 32
+    }
+}
