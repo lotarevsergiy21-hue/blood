@@ -1,0 +1,182 @@
+/// Regression tests for `SIO_UDP_CONNRESET` on connected vs unconnected Windows UDP sockets.
+namespace std
+
+/// Returns the loopback address for `family` at `port`.
+priv fn udp_reset_loopback(family: std.sys.IpFamily, port: u16) -> std.sys.SocketAddr {
+    match family {
+        .V4 => std.sys.SocketAddr.localhost(port),
+        .V6 => std.sys.SocketAddr.localhost_v6(port),
+    }
+}
+
+/// Binds an ephemeral UDP loopback socket, reads its port, closes it, and returns that port.
+priv fn udp_reset_closed_port(
+    family: std.sys.IpFamily,
+) -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let sock = std.sys.bind_udp(udp_reset_loopback(family, 0))?
+    defer std.sys.Net.close_quiet(move sock)
+    std.sys.Net.local_port(sock)?
+}
+
+/// Sets `SO_RCVTIMEO` to `ms` milliseconds on Windows socket `fd`.
+priv fn udp_reset_set_rcvtimeo(fd: std.os.Fd, ms: i32) needs { std.test.Asserts } {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    let rc: i32 = try {
+        std.rt.win_net_set_option_raw(fd.borrow().raw_fd(), std.os.SOL_SOCKET, NET_SO_RCVTIMEO, ms)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    assert rc == 0
+}
+
+/// Calls blocking `Net.recv` on `fd` with a 1-second timeout and returns the `IoKind.Other` errno,
+/// `0` on data, `-2` on timeout, or `-1` on any other `IoError`.
+priv fn udp_reset_recv_errno(
+    fd: std.os.Fd,
+) -> i32 needs { std.sys.Net, std.test.Asserts } {
+    udp_reset_set_rcvtimeo(fd, 1000)
+    let buf = std.bytes.Bytes.new()
+    try {
+        let _ = std.sys.Net.recv(fd, mut buf)?
+        0
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } => code,
+        std.sys.IoError { kind: .TimedOut, .. } => -2,
+        std.sys.IoError => -1,
+    }
+}
+
+/// Waits up to 1 second in `WSAPoll` for readability or error on Windows non-blocking socket `fd`,
+/// then verifies `Net.recv` returns `ECONNRESET`.
+priv fn assert_udp_nonblocking_connreset(
+    fd: std.os.Fd,
+) needs { std.sys.Net, std.test.Asserts } {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    let poll_rc: i32 = try {
+        let held = win_socket_pin(fd.borrow().raw_fd())?
+        defer win_fd_unpin(move held)
+        let pfd = std.sys.WsaPollFd.new(held.handle, std.sys.WSA_POLLRDNORM)
+        provide { WinNetSys } { WinNetSys.wsa_poll(mut pfd, 1, 1000) }
+    } catch {
+        std.os.Errno { code } => -code,
+    }
+    assert poll_rc > 0
+    let buf = std.bytes.Bytes.new()
+    let got: i32 = try {
+        let _ = std.sys.Net.recv(fd, mut buf)?
+        0
+    } catch {
+        std.sys.IoError { kind: .Other { code }, .. } => code,
+        std.sys.IoError => -1,
+    }
+    assert got == std.os.ECONNRESET
+}
+
+/// Verifies unconnected `bind_udp` ignores ICMP Port Unreachable while `dial_udp` and
+/// `Net.connect_fd` (blocking and non-blocking) report `ECONNRESET` on Windows for `family`.
+priv fn assert_udp_connreset_family(
+    family: std.sys.IpFamily,
+) needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError } {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    let dead = udp_reset_closed_port(family)?
+    let dead_addr = udp_reset_loopback(family, dead)
+
+    // Unconnected socket: wait 100 ms in recv_from after sending to a closed port, confirm
+    // no ECONNRESET is surfaced, then confirm a normal self-datagram still arrives.
+    let unconnected = std.sys.bind_udp(udp_reset_loopback(family, 0))?
+    defer std.sys.Net.close_quiet(move unconnected)
+    let own_port = std.sys.Net.local_port(unconnected)?
+    let _ = std.sys.Net.send_to(unconnected, dead_addr, b"nobody")?
+    udp_reset_set_rcvtimeo(unconnected, 100)
+    let rx = std.bytes.Bytes.new()
+    let probe_timed_out = try {
+        let _ = std.sys.Net.recv_from(unconnected, mut rx, 64)?
+        false
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => true,
+        std.sys.IoError => false,
+    }
+    assert probe_timed_out
+    udp_reset_set_rcvtimeo(unconnected, 1000)
+    let _ = std.sys.Net.send_to(unconnected, udp_reset_loopback(family, own_port), b"self")?
+    let std.sys.DatagramInfo { len, .. } = std.sys.Net.recv_from(unconnected, mut rx, 64)?
+    assert len == 4
+    assert rx.view_of().eq(b"self")
+
+    // Connected socket via dial_udp (blocking recv with SO_RCVTIMEO).
+    let dialed = std.sys.dial_udp(dead_addr)?
+    defer std.sys.Net.close_quiet(move dialed)
+    std.sys.Net.send(dialed, b"ping")?
+    assert udp_reset_recv_errno(dialed) == std.os.ECONNRESET
+
+    // Connected socket via Net.socket + Net.connect_fd (blocking recv).
+    let manual = std.sys.Net.socket(family, .Datagram)?
+    defer std.sys.Net.close_quiet(move manual)
+    std.sys.Net.connect_fd(manual, dead_addr)?
+    std.sys.Net.send(manual, b"ping")?
+    assert udp_reset_recv_errno(manual) == std.os.ECONNRESET
+
+    // Non-blocking recv on a dial_udp socket after WSAPoll reports readability or error.
+    let nb_dialed = std.sys.dial_udp(dead_addr)?
+    defer std.sys.Net.close_quiet(move nb_dialed)
+    std.sys.Net.send(nb_dialed, b"ping")?
+    std.sys.Net.set_nonblocking(nb_dialed, true)?
+    assert_udp_nonblocking_connreset(nb_dialed)
+
+    // Non-blocking connect_fd followed by send and non-blocking recv.
+    let nb_conn = std.sys.Net.socket(family, .Datagram)?
+    defer std.sys.Net.close_quiet(move nb_conn)
+    std.sys.Net.set_nonblocking(nb_conn, true)?
+    std.sys.Net.connect_fd(nb_conn, dead_addr)?
+    std.sys.Net.send(nb_conn, b"ping")?
+    assert_udp_nonblocking_connreset(nb_conn)
+}
+
+@target(os: "windows")
+test "connected Windows IPv4 UDP sockets report ECONNRESET while bind_udp stays usable" {
+    provide { std.sys.Net.Live } {
+        assert_udp_connreset_family(.V4)?
+    }
+}
+
+@target(os: "windows")
+test "connected Windows IPv6 UDP sockets report ECONNRESET while bind_udp stays usable" {
+    provide { std.sys.Net.Live } {
+        let probe_opt: Option<std.sys.IoError> = try {
+            let s = std.sys.bind_udp(std.sys.SocketAddr.localhost_v6(0))?
+            std.sys.Net.close_quiet(move s)
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if probe_opt is .Some(err) {
+            if err.kind is .Other { code } {
+                if code == std.os.EAFNOSUPPORT || code == std.os.EADDRNOTAVAIL {
+                    return
+                }
+            }
+            fail err
+        }
+        assert_udp_connreset_family(.V6)?
+    }
+}
+
+test "win_set_udp_connreset fails ENOSYS off Windows" {
+    if std.os.target() is .Windows {
+        return
+    }
+    let got: i32 = try {
+        win_set_udp_connreset(0, .Enable)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    assert got == std.os.ENOSYS
+}

@@ -79,7 +79,8 @@ priv fn std.os.win_net_connect_blocking_in_bracket(raw: i32, sin: std.os.SockAdd
 
 /// Shared body of [[std.rt.win_net_connect_blocking]] (`sliced == 0`) and
 /// [[std.os.win_net_connect_blocking_in_bracket]] (`sliced == 1`): blocking Winsock `connect`,
-/// completing `WSAEINTR` via [[win_wait_connect]].
+/// completing `WSAEINTR` via [[win_wait_connect]]. Re-enables `SIO_UDP_CONNRESET` on connected
+/// datagram sockets so ICMP Port Unreachable surfaces as `ECONNRESET` on later receives.
 priv fn win_connect_blocking_impl(raw: i32, sin: std.os.SockAddrIn, namelen: i32, sliced: u32) fails { std.os.Errno } {
     if !(std.os.target() is .Windows) {
         fail std.os.Errno { code: std.os.ENOSYS }
@@ -95,6 +96,9 @@ priv fn win_connect_blocking_impl(raw: i32, sin: std.os.SockAddrIn, namelen: i32
         } else {
             fail std.os.Errno { code }
         }
+    }
+    if win_net_get_option_pinned(sock, std.os.SOL_SOCKET, NET_SO_TYPE)? == std.os.SOCK_DGRAM {
+        win_set_udp_connreset(sock, .Enable)?
     }
 }
 
