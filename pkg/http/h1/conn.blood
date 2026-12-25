@@ -172,6 +172,7 @@ priv const REQ_BODY_CHUNKED: u8 = 2;
 priv const REQ_BODY_COMPLETE: u8 = 4;
 priv const REQ_METHOD_HEAD: u8 = 8;
 priv const REQ_BODY_LEN: u8 = 16;
+priv const REQ_SKIPPED_CRLF: u8 = 32
 
 /// Small bounded slack added when sizing `rx` to a validated framed `Content-Length` body so a
 /// short trailing pipelined request does not trigger an extra full-buffer doubling.
@@ -442,6 +443,22 @@ priv fn handler_ops_handle(req: WireRequest, rx: std.bytes.Bytes, at: u64, date:
     ConnHandlerOps.handle(req, rx.view_range(at, rx.len()), date, close, mut tx)
 }
 
+/// Ignores at most one leading empty CRLF line before a request-line (RFC 9112 section 2.2)
+/// when no head scan or body is in progress, without advancing or resetting deadlines.
+priv fn skip_leading_crlf(mut c: Conn) {
+    if c.req_state.chunk_meta != 0 || c.scan != 0
+        || (c.req_state.flags & (REQ_HEAD_CHECKED | REQ_SKIPPED_CRLF)) != 0
+    {
+        return
+    }
+    if c.owed() && c.rx.len() - c.at >= 2
+        && c.rx.byte(c.at) == '\r' && c.rx.byte(c.at + 1) == '\n'
+    {
+        c.at += 2
+        c.req_state.flags |= REQ_SKIPPED_CRLF
+    }
+}
+
 priv fn drive_with_action(mut c: Conn, trust: AnswerTrust,
                           act: |Ask, std.bytes.Bytes, u64, [u8], mut std.bytes.Bytes| -> DriveReply,
                           cfg: Config, now: Now, force_close: bool) -> DriveResult needs { ConnHandlerOps } {
@@ -449,6 +466,8 @@ priv fn drive_with_action(mut c: Conn, trust: AnswerTrust,
     let outcome: DriveResult = DriveResult.None
     let close: bool = loop {
         if !c.owed() || c.tx.len() >= PIPE_CAP { compact(mut c); break false }
+        skip_leading_crlf(mut c)
+        if !c.owed() { compact(mut c); break false }
         let active = c.req_state.chunk_meta
         if active == 0 && c.head_checked() && has_body_len_hint(c) {
             let head_end: u64 = c.scan + 4

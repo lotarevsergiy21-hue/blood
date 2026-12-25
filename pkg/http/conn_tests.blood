@@ -1515,3 +1515,155 @@ test "feed_raw grows a wipe-marked upgraded rx with conn_reserve_rx_wipe capacit
     assert c.rx.len() == expected.len() && c.rx.view_of().eq(expected.view_of())
 }
 
+test "server ignores one leading empty CRLF line per request and rejects extras or bare LF" {
+    let get = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+    let cfg = Config { idle_ms: 100, read_progress_ms: 20, write_ms: 30, linger_ms: 20 }
+
+    // 1. One leading CRLF before first request and between pipelined requests (received_service).
+    let app = Echo { hits: 0 }
+    let c = Conn.open(cfg, 0)
+    feed(mut c, mut app, "\r\n${get}\r\n${get}", 1)
+    assert app.hits == 2
+    assert responses(unsent(c)) == 2
+
+    // 2. Trailing CRLF after a POST body and split across two reads.
+    let post = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi"
+    let app2 = Echo { hits: 0 }
+    let c2 = Conn.open(cfg, 0)
+    feed(mut c2, mut app2, "${post}\r", 1)
+    assert app2.hits == 1
+    assert c2.owed()
+    write_out(mut c2, 2)
+    feed(mut c2, mut app2, "\n", 3)
+    assert !c2.owed()
+    assert c2.rx.len() == 0
+    assert c2.at == 0
+    assert is_idle_keepalive(c2)
+    feed(mut c2, mut app2, get, 4)
+    assert app2.hits == 2
+
+    // 3. Only CRLF before request leaves rx empty, does not extend deadline, and stays idle.
+    let app3 = Echo { hits: 0 }
+    let c3 = Conn.open(cfg, 10)
+    received_echo(mut c3, mut app3, echo_routes(), cfg, at(10))
+    c3.rx.push_str("\r\n")
+    received_echo(mut c3, mut app3, echo_routes(), cfg, at(50))
+    assert app3.hits == 0
+    assert !c3.owed()
+    assert c3.rx.len() == 0
+    assert c3.phase() == Phase.Reading { until_ms: 110 }
+    tick(mut c3, cfg, at(110))
+    assert c3.phase() == Phase.Closed
+
+    // 4. Keep-alive with only CRLF is idle for drain; CRLF + partial request is not idle.
+    let app4 = Echo { hits: 0 }
+    let c4 = Conn.open(cfg, 0)
+    feed(mut c4, mut app4, get, 1)
+    write_out(mut c4, 2)
+    feed(mut c4, mut app4, "\r\n", 3)
+    assert is_idle_keepalive(c4)
+    feed(mut c4, mut app4, "G", 4)
+    assert !is_idle_keepalive(c4)
+    assert c4.rx.len() > c4.at
+    feed(mut c4, mut app4, "ET / HTTP/1.1\r\nHost: x\r\n\r\n", 5)
+    assert app4.hits == 2
+
+    // 4b. Fresh connection: only CRLF leaves rx.len() == at; CRLF + G keeps rx.len() > at.
+    let app4b = Echo { hits: 0 }
+    let c4b = Conn.open(cfg, 0)
+    feed(mut c4b, mut app4b, "\r\nG", 1)
+    assert c4b.rx.len() > c4b.at
+    feed(mut c4b, mut app4b, "ET / HTTP/1.1\r\nHost: x\r\n\r\n", 2)
+    assert app4b.hits == 1
+
+    // 5. Same behavior on the Handler / received_with path (accept 1 CRLF, reject 2nd and bare LF).
+    let h = GateHandler { checks: 0, handles: 0 }
+    let c5 = Conn.open(cfg, 0)
+    c5.rx.push_str("\r\nGET / HTTP/1.1\r\nHost: x\r\nAuthorization: ok\r\n\r\n")
+    received_with(mut c5, mut h, cfg, at(1))
+    assert h.checks == 1
+    assert h.handles == 1
+    assert unsent(c5).starts_with("HTTP/1.1 200 OK\r\n")
+    let h_bad = GateHandler { checks: 0, handles: 0 }
+    let c5b = Conn.open(cfg, 0)
+    c5b.rx.push_str("\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nAuthorization: ok\r\n\r\n")
+    received_with(mut c5b, mut h_bad, cfg, at(1))
+    assert h_bad.checks == 0
+    assert unsent(c5b).starts_with("HTTP/1.1 400 Bad Request\r\n")
+    let h_lf = GateHandler { checks: 0, handles: 0 }
+    let c5c = Conn.open(cfg, 0)
+    c5c.rx.push_str("\nGET / HTTP/1.1\r\nHost: x\r\nAuthorization: ok\r\n\r\n")
+    received_with(mut c5c, mut h_lf, cfg, at(1))
+    assert h_lf.checks == 0
+    assert unsent(c5c).starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+    // 6. Second leading CRLF (same read or next read), bare LF, bare CR, and SP+CRLF stay 400.
+    assert refused_once("\r\n\r\n${get}", "400 Bad Request")
+    assert refused_once("\n${get}", "400 Bad Request")
+    assert refused_once("\r${get}", "400 Bad Request")
+    assert refused_once(" \r\n${get}", "400 Bad Request")
+
+    let app6 = Echo { hits: 0 }
+    let c6 = Conn.open(cfg, 0)
+    feed(mut c6, mut app6, "\r\n", 1)
+    assert !c6.owed()
+    feed(mut c6, mut app6, "\r\n", 2)
+    assert c6.owed()
+    feed(mut c6, mut app6, get, 3)
+    assert app6.hits == 0
+    assert unsent(c6).starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+    // 7. Skipped trailing CRLF survives write_out, so a second CRLF after write_out is 400.
+    let app7 = Echo { hits: 0 }
+    let c7 = Conn.open(cfg, 0)
+    feed(mut c7, mut app7, "${post}\r\n", 1)
+    assert app7.hits == 1
+    assert !c7.owed()
+    write_out(mut c7, 2)
+    feed(mut c7, mut app7, "\r\n${get}", 3)
+    assert app7.hits == 1
+    assert unsent(c7).starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+    // 8. A Content-Length: 2 body of literally CRLF is preserved, and chunked body + CRLF works.
+    let app8 = Echo { hits: 0 }
+    let c8 = Conn.open(cfg, 0)
+    feed(mut c8, mut app8, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n", 1)
+    assert app8.hits == 0
+    feed(mut c8, mut app8, "\r\n", 2)
+    assert app8.hits == 1
+    assert unsent(c8).ends_with("\r\n\r\n\r\n")
+    write_out(mut c8, 3)
+    let chunked = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n"
+    feed(mut c8, mut app8, "${chunked}2\r\nok\r\n0\r\n\r\n\r\n${get}", 4)
+    assert app8.hits == 3
+    assert responses(unsent(c8)) == 2
+
+    // 9. Split CRLF leaving rx empty closes cleanly on tick without emitting 408.
+    let app9 = Echo { hits: 0 }
+    let c9 = Conn.open(cfg, 0)
+    feed(mut c9, mut app9, get, 1)
+    write_out(mut c9, 2)
+    c9.rx.push_str("\r")
+    received_echo(mut c9, mut app9, echo_routes(), cfg, at(5))
+    c9.rx.push_str("\n")
+    received_echo(mut c9, mut app9, echo_routes(), cfg, at(10))
+    assert is_idle_keepalive(c9)
+    tick(mut c9, cfg, at(200))
+    assert c9.phase() == Phase.Closed
+    assert c9.tx.len() == 0
+
+    // 10. PIPE_CAP pause followed by trailing CRLF and next request resumes cleanly.
+    let big_body = std.text.repeat("a", PIPE_CAP)
+    let big_head = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: ${big_body.len()}\r\n\r\n"
+    let big_cfg = Config { max_body: PIPE_CAP + 64 }
+    let app10 = Echo { hits: 0 }
+    let c10 = Conn.open(big_cfg, 0)
+    c10.rx.push_str("${big_head}${big_body}\r\n${get}")
+    received_echo(mut c10, mut app10, echo_routes(), big_cfg, at(1))
+    assert app10.hits == 1
+    assert c10.tx.len() >= PIPE_CAP
+    wrote(mut c10, c10.tx.len() - c10.sent, big_cfg, 2)
+    received_echo(mut c10, mut app10, echo_routes(), big_cfg, at(3))
+    assert app10.hits == 2
+    assert c10.rx.len() == 0
+}

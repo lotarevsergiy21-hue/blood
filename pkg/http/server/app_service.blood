@@ -467,6 +467,8 @@ priv fn received_dispatch_mode(mut c: Conn, router: Router, id: ConnId, cfg: Con
     let outcome: DriveResult = DriveResult.None
     let close: bool = loop {
         if !c.owed() || c.tx.len() >= PIPE_CAP { compact(mut c); break false }
+        skip_leading_crlf(mut c)
+        if !c.owed() { compact(mut c); break false }
         let active: u8 = c.req_state.chunk_meta
         let scan: u64 = if active == 0 { c.scan } else { 0 }
         let parsed = next_head(c.rx.view_range(c.at, c.rx.len()), mut scan, c.limits())
