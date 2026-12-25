@@ -1,0 +1,59 @@
+/// Parser tests for `move` access modifiers on list comprehension sources.
+namespace blood
+
+/// Return the first `Comprehension` node parsed from `src`.
+priv fn comp_move_find(src: str) -> (Surface, SurfaceExprId) fails { Rejected } {
+    let tree = parse(src)?
+    let found: Option<SurfaceExprId> = for i in 0..tree.exprs.len() {
+        if tree.exprs[i].kind is .Comprehension { break .Some(Ordinal.of(i)) }
+    } else { .None }
+    match found {
+        .Some(id) => (tree, id)
+        .None => fail parse_gap(0, "expected a comprehension")
+    }
+}
+
+test "list comprehension parses move on source separately from the source expression" {
+    let (moved_tree, moved_id) = comp_move_find("fn f(xs: [u64]) { [x for x in move xs] }")?
+    let .Comprehension { access, source, end, filter, .. } = moved_tree.exprs[moved_id.index()].kind
+        else { assert false; return }
+    assert access is .Move
+    assert end is .None
+    assert filter is .None
+    assert moved_tree.exprs[source.index()].kind is .Path { name } && name == "xs"
+
+    let (view_tree, view_id) = comp_move_find("fn f(xs: [u64]) { [x for x in xs] }")?
+    assert view_tree.exprs[view_id.index()].kind is .Comprehension { access: .View, .. }
+
+    let (ident_tree, ident_id) = comp_move_find("fn f(move_xs: [u64]) { [x for x in move_xs] }")?
+    let .Comprehension { access: id_acc, source: id_src, .. } =
+        ident_tree.exprs[ident_id.index()].kind else { assert false; return }
+    assert id_acc is .View
+    assert ident_tree.exprs[id_src.index()].kind is .Path { name } && name == "move_xs"
+
+    let (flt_tree, flt_id) = comp_move_find("fn f(a: A) { [x for x in move a.xs if x.ok] }")?
+    let .Comprehension { access: flt_acc, source: flt_src, filter: flt_expr, .. } =
+        flt_tree.exprs[flt_id.index()].kind else { assert false; return }
+    assert flt_acc is .Move
+    assert flt_expr is .Some
+    assert flt_tree.exprs[flt_src.index()].kind is .Field
+
+    let (paren_tree, paren_id) = comp_move_find("fn f(xs: [u64]) { [x for x in (move xs)] }")?
+    assert paren_tree.exprs[paren_id.index()].kind is .Comprehension { access: .View, .. }
+
+    let (rng_tree, rng_id) = comp_move_find("fn f() { [x for x in move 0..10] }")?
+    let .Comprehension { access: rng_acc, end: rng_end, .. } =
+        rng_tree.exprs[rng_id.index()].kind else { assert false; return }
+    assert rng_acc is .Move
+    assert rng_end is .Some
+}
+
+test "list comprehension keeps mut source modifier rejected" {
+    let rejected = try {
+        let _ = parse("fn f(mut xs: [u64]) { [x for x in mut xs] }")?
+        false
+    } catch {
+        Rejected => true
+    }
+    assert rejected
+}

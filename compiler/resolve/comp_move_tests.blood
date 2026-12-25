@@ -1,0 +1,311 @@
+/// Resolver tests for `move` access on Vec, Set, fallback `ListClause`, and quoted comprehensions.
+namespace blood.resolve
+
+/// Return standard collection bindings plus `t.Bowl` and `t.Tray`.
+priv fn comp_move_names() -> Vec<str> {
+    let full = ecp_depth_full()
+    full.push("t.Bowl")
+    full.push("t.Tray")
+    full
+}
+
+/// Collect `ForSource.Seq` conventions emitted by `For` loops in `d`.
+priv fn comp_move_for_seq_accesses(d: blood.Def) -> Vec<std.meta.Convention> {
+    let out: Vec<std.meta.Convention> = []
+    for node in d.exprs {
+        if node is .For { each } && each.source is .Seq { access, .. } {
+            out.push(access)
+        }
+    }
+    out
+}
+
+/// Count `ExprNode.Move` nodes in `d`.
+priv fn comp_move_node_count(d: blood.Def) -> u64 {
+    let count = 0
+    for node in d.exprs {
+        if node is .Move { count += 1 }
+    }
+    count
+}
+
+/// Return true when resolving `src` with `names` fails with `Feature.Construct { what: .For }`.
+priv fn comp_move_rejects_range(src: str, names: Vec<str>) -> bool {
+    try {
+        let _ = expr_fixture(src, names)?
+        false
+    } catch {
+        blood.Rejected => false
+        blood.Unsupported { feature, .. } => feature is .Construct { what: .For }
+    }
+}
+
+test "vec comprehension over move emits Move loop access and matches explicit for-in-move" {
+    let names = comp_move_names()
+    let comp_src = "namespace t\nfn f(move xs: Vec<u32>) -> Vec<u32> { [a for a: u32 in move xs] }"
+    let loop_src =
+        "namespace t\nfn f(move xs: Vec<u32>) -> Vec<u32> {\n"
+    loop_src.push("    let out: Vec<u32> = Vec.new<u32>()\n")
+    loop_src.push("    for a: u32 in move xs { Vec.push(mut out, a) }\n")
+    loop_src.push("    out\n}")
+    let comp_def = control_fixture(comp_src, names)?
+    let loop_def = control_fixture(loop_src, names)?
+    let comp_bytes = seal_bytes(comp_def, blood.TextSpan { lo: 0, hi: 0 })?
+    let loop_bytes = seal_bytes(loop_def, blood.TextSpan { lo: 0, hi: 0 })?
+    assert comp_bytes == loop_bytes
+
+    let acc_comp = comp_move_for_seq_accesses(comp_def)
+    assert acc_comp.len() == 1
+    assert acc_comp[0] is .Move
+    assert comp_move_node_count(comp_def) == 0
+
+    let explicit_src = "namespace t\nfn f(move all: Vec<Bowl>) {\n"
+    explicit_src.push("    [Tray { held: move a.sizes } for a in move all]\n}")
+    let explicit_move = control_fixture(explicit_src, names)?
+    let acc_explicit = comp_move_for_seq_accesses(explicit_move)
+    assert acc_explicit.len() == 1
+    assert acc_explicit[0] is .Move
+    assert comp_move_node_count(explicit_move) == 1
+
+    let borrowed = control_fixture(
+        "namespace t\nfn f(all: Vec<Bowl>) { [Tray { held: a.sizes } for a in all] }",
+        names,
+    )?
+    let acc_borrowed = comp_move_for_seq_accesses(borrowed)
+    assert acc_borrowed.len() == 1
+    assert acc_borrowed[0] is .Read
+    assert comp_move_node_count(borrowed) == 0
+
+    let tuple_moved = control_fixture(
+        "namespace t\nfn f(move items: Vec<Bowl>) { [(c.id, c.name) for c in move items] }",
+        names,
+    )?
+    let acc_tuple = comp_move_for_seq_accesses(tuple_moved)
+    assert acc_tuple.len() == 1
+    assert acc_tuple[0] is .Move
+}
+
+test "set, fallback ListClause, and quote comprehensions preserve move and reject ranges" {
+    let names = comp_move_names()
+    let set_src =
+        "namespace t\nfn f(move xs: Vec<u64>) { let s: std.Set<u64> = [x for x in move xs]; s }"
+    let set_def = control_fixture(set_src, names)?
+    let acc_set = comp_move_for_seq_accesses(set_def)
+    assert acc_set.len() == 1
+    assert acc_set[0] is .Move
+    assert comp_move_node_count(set_def) == 0
+
+    let set_view_src =
+        "namespace t\nfn f(xs: Vec<u64>) { let s: std.Set<u64> = [x for x in xs]; s }"
+    let set_view_def = control_fixture(set_view_src, names)?
+    let acc_set_view = comp_move_for_seq_accesses(set_view_def)
+    assert acc_set_view.len() == 1
+    assert acc_set_view[0] is .Read
+
+    let fallback = control_fixture(
+        "namespace t\nfn f(move xs: Vec<u64>) { [x for x in move xs] }",
+        [],
+    )?
+    let clause_access: Option<std.meta.Convention> = for node in fallback.exprs {
+        if node is .List { clause: .Some(cl), .. } && cl.source is .Seq { access, .. } {
+            break .Some(access)
+        }
+    } else { .None }
+    assert clause_access is .Some(.Move)
+    assert comp_move_node_count(fallback) == 0
+
+    let q_move = expr_fixture(
+        "namespace t\nfn f(b: u64, xs: u64) { quote { [x for x: u64 in move $$xs] } }",
+        ql_names(),
+    )?
+    assert ql_has_enum_init_fields(q_move.c.d, "Move", [])
+
+    let q_view = expr_fixture(
+        "namespace t\nfn f(b: u64, xs: u64) { quote { [x for x: u64 in $$xs] } }",
+        ql_names(),
+    )?
+    assert ql_has_enum_init_fields(q_view.c.d, "Read", [])
+    assert !ql_has_enum_init_fields(q_view.c.d, "Move", [])
+
+    assert comp_move_rejects_range(
+        "namespace t\nfn f() { [x for x in move 0..10] }",
+        names,
+    )
+    assert comp_move_rejects_range(
+        "namespace t\nfn f() { let s: std.Set<u64> = [x for x in move 0..10]; s }",
+        names,
+    )
+    assert comp_move_rejects_range(
+        "namespace t\nfn f() { [x for x in move 0..10] }",
+        [],
+    )
+    assert comp_move_rejects_range(
+        "namespace t\nfn f(b: u64, n: u64) { quote { [x for x: u64 in move 0..$$n] } }",
+        ql_names(),
+    )
+}
+
+priv const COMP_E2E_STD: str = """
+namespace std
+pub trait Copy {}
+pub trait Clone {}
+pub trait Discard {}
+pub fn std.buf.new<T: ?Discard>() -> buf<T> = @intrinsic("buf_new")
+pub fn std.buf.push<T: ?Discard>(mut b: buf<T>, move x: T) = @intrinsic("buf_push")
+pub fn std.buf.len<T: ?Discard>(b: buf<T>) -> u64 = @intrinsic("buf_len")
+pub fn std.buf.get<T>(b: buf<T>, i: u64) -> T = @intrinsic("buf_get")
+pub fn std.buf.set<T: ?Discard>(mut b: buf<T>, i: u64, move x: T) = @intrinsic("buf_set")
+pub fn std.buf_slice<T>(b: buf<T>, start: u64, end: u64) -> [T] = @intrinsic("buf_slice")
+@prelude
+pub struct std.Vec<T> { items: buf<T> }
+pub fn std.Vec.new<T: ?Discard>() -> std.Vec<T> { std.Vec<T> { items: std.buf.new<T>() } }
+pub fn std.Vec.push<T: ?Discard>(mut v: std.Vec<T>, move x: T) {
+    std.buf.push<T>(mut v.items, move x)
+}
+pub fn std.Vec.len<T: ?Discard>(v: std.Vec<T>) -> u64 { std.buf.len<T>(v.items) }
+@prelude
+pub enum std.Option<T> { None, Some { value: T } }
+"""
+
+priv const COMP_E2E_RT: str = """
+namespace std.rt
+pub fn buf_flush() {}
+pub fn buf_alloc_exact_buf(a: u64, b: u64, c: u64) -> u64 { 0 }
+pub fn buf_alloc_zeroed_buf(a: u64, b: u64, c: u64) -> u64 { 0 }
+pub fn buf_alloc_exact_buf_aligned(a: u64, b: u64, c: u64, d: u64) -> u64 { 0 }
+pub fn buf_alloc_zeroed_buf_aligned(a: u64, b: u64, c: u64, d: u64) -> u64 { 0 }
+pub fn buf_grow_val(a: u64, b: u64, c: u64, d: u64, e: u64) -> (u64, u64) { (0, 0) }
+pub fn buf_grow_val_aligned(
+    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64,
+) -> (u64, u64) { (0, 0) }
+pub fn buf_copy_val_aligned(
+    a: u64, b: u64, c: u64, d: u64, e: u64, f: u64,
+) -> (u64, u64, u64) { (0, 0, 0) }
+pub fn buf_free_sized(p: u64, size: u64, align: u64) {}
+pub fn str_clone_val(a: u64, b: u64, c: u64) -> (u64, u64, u64) { (0, 0, 0) }
+pub fn str_free_val(data: u64, cap: u64) {}
+pub fn str_slice_v2(s: str, a: u64, b: u64, c: bool, d: u64) -> str { "" }
+pub fn str_copy_bytes(dst: u64, src: str) {}
+pub fn str_equal(a: str, b: str) -> bool { false }
+"""
+
+/// Compile and execute `body` inside `namespace app` via `blood.check.check_k2_run`.
+priv fn comp_move_run_status(body: str) -> str {
+    let std_files: Vec<(str, str)> = [("vec.blood", COMP_E2E_STD), ("rt.blood", COMP_E2E_RT)]
+    try {
+        let out = blood.check.check_k2_run(std_files, "namespace app\n$body", "app.entry", 400000)?
+        "ok:$out"
+    } catch {
+        blood.drive.CloseFault.Check { fault } => match fault.why {
+            .Rejected { diags } => {
+                if diags.len() > 0 { "reject:check:${blood.code_name(diags[0].code)}" }
+                else { "reject:check:empty" }
+            }
+            .Unsupported { gap } => "reject:unsup:${blood.feature_name(gap.feature)}:${gap.rule}"
+            _ => "reject:check:other"
+        }
+        blood.drive.CloseFault.Unsupported { gap, .. } =>
+            "reject:unsup:${blood.feature_name(gap.feature)}:${gap.rule}"
+        blood.drive.CloseFault.InvalidBir { reason, .. } => "reject:bir:$reason"
+        blood.drive.CloseFault.BodyGap { reason, .. } => "reject:gap:$reason"
+        blood.Rejected => "reject:front"
+        blood.Unsupported => "reject:front_unsup"
+        blood.drive.CloseFault.MissingRuntime => "reject:rt"
+        blood.drive.CloseFault.Malformed => "reject:malformed"
+        blood.eval.Gap => "reject:eval_gap"
+        blood.eval.Trap => "reject:trap"
+        blood.drive.CloseFault.ConstEval => "reject:const"
+        blood.drive.CloseFault.SymbolCollision => "reject:collision"
+        blood.drive.CloseFault.InvalidTarget => "reject:target"
+        blood.drive.CloseFault.EmptyTests => "reject:empty"
+        NotFound => "reject:not_found"
+    }
+}
+
+test "list comprehension over move runs end-to-end while borrowed stays rejected" {
+    let types = """
+    struct Bowl { sizes: Vec<u64> }
+    struct Tray { held: Vec<u64> }
+    struct Card { id: u64, name: str }
+    """
+    let owned = """
+    $types
+    fn trays(move all: Vec<Bowl>) -> Vec<Tray> { [Tray { held: a.sizes } for a in move all] }
+    pub fn entry() -> u64 { trays([Bowl { sizes: [1, 2] }, Bowl { sizes: [3] }]).len() }
+    """
+    assert comp_move_run_status(owned) == "ok:2"
+
+    let owned_explicit = """
+    $types
+    fn trays(move all: Vec<Bowl>) -> Vec<Tray> { [Tray { held: move a.sizes } for a in move all] }
+    pub fn entry() -> u64 { trays([Bowl { sizes: [1, 2] }]).len() }
+    """
+    assert comp_move_run_status(owned_explicit) == "ok:1"
+
+    let owned_filtered = """
+    $types
+    fn trays(move all: Vec<Bowl>) -> Vec<Tray> {
+        [Tray { held: a.sizes } for a in move all if a.sizes.len() > 1]
+    }
+    pub fn entry() -> u64 { trays([Bowl { sizes: [1] }, Bowl { sizes: [2, 3] }]).len() }
+    """
+    assert comp_move_run_status(owned_filtered) == "ok:1"
+
+    let tuple_moved = """
+    $types
+    fn pairs(move list: Vec<Card>) -> Vec<(u64, str)> { [(c.id, c.name) for c in move list] }
+    pub fn entry() -> u64 { pairs([Card { id: 1, name: "a" }, Card { id: 2, name: "b" }]).len() }
+    """
+    assert comp_move_run_status(tuple_moved) == "ok:2"
+
+    let destructured = """
+    $types
+    fn held(move all: Vec<Bowl>) -> Vec<Vec<u64>> { [s for Bowl { sizes: s } in move all] }
+    pub fn entry() -> u64 { held([Bowl { sizes: [1, 2] }, Bowl { sizes: [3] }]).len() }
+    """
+    assert comp_move_run_status(destructured) == "ok:2"
+
+    let borrowed = """
+    $types
+    fn trays(all: Vec<Bowl>) -> Vec<Tray> { [Tray { held: a.sizes } for a in all] }
+    pub fn entry() -> u64 { trays([Bowl { sizes: [1] }]).len() }
+    """
+    let borrowed_loop = """
+    $types
+    fn trays(all: Vec<Bowl>) -> Vec<Tray> {
+        let out: Vec<Tray> = []
+        for a in all { out.push(Tray { held: a.sizes }) }
+        out
+    }
+    pub fn entry() -> u64 { trays([Bowl { sizes: [1] }]).len() }
+    """
+    let borrowed_st = comp_move_run_status(borrowed)
+    assert borrowed_st.starts_with("reject:bir:") || borrowed_st.starts_with("reject:unsup:")
+    assert borrowed_st == comp_move_run_status(borrowed_loop)
+
+    let tuple_borrowed = """
+    $types
+    fn pairs(list: Vec<Card>) -> Vec<(u64, str)> { [(c.id, c.name) for c in list] }
+    pub fn entry() -> u64 { pairs([Card { id: 1, name: "a" }]).len() }
+    """
+    assert comp_move_run_status(tuple_borrowed) == borrowed_st
+
+    let move_borrowed_param = """
+    $types
+    fn trays(all: Vec<Bowl>) -> Vec<Tray> { [Tray { held: a.sizes } for a in move all] }
+    pub fn entry() -> u64 { trays([Bowl { sizes: [1] }]).len() }
+    """
+    assert comp_move_run_status(move_borrowed_param) ==
+        "reject:check:${blood.code_name(.LinearCopy)}"
+
+    let use_after_move = """
+    $types
+    fn trays(move all: Vec<Bowl>) -> u64 {
+        let _ = [Tray { held: a.sizes } for a in move all]
+        all.len()
+    }
+    pub fn entry() -> u64 { trays([Bowl { sizes: [1] }]) }
+    """
+    assert comp_move_run_status(use_after_move) ==
+        "reject:check:${blood.code_name(.UseAfterMove)}"
+}
