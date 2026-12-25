@@ -1,0 +1,73 @@
+/// Regression tests verifying derived `Eq` and `Ord` on recursive enums avoid allocating the
+/// iterative worklist on leaf variants, tag mismatches, and empty `Vec<Self>` fields while
+/// staying stack-safe on deeply nested values.
+namespace std
+
+@derive(std.Eq, std.Ord)
+priv enum EnumEqSample {
+    Num(i32),
+    Pair(i32, str),
+    List(std.Vec<EnumEqSample>),
+    Tagged(std.Vec<EnumEqSample>, i32),
+}
+
+@inline(never)
+priv fn enum_eq_pair(a: EnumEqSample, b: EnumEqSample) -> bool {
+    a == b
+}
+
+@inline(never)
+priv fn enum_cmp_pair(a: EnumEqSample, b: EnumEqSample) -> std.Ordering {
+    std.Ord.cmp(a, b)
+}
+
+priv fn enum_eq_nested(depth: u64, leaf: i32) -> EnumEqSample {
+    let cur = EnumEqSample.Num(leaf)
+    for _ in 0..depth {
+        cur = EnumEqSample.List([cur])
+    }
+    cur
+}
+
+test "derived Eq on recursive enum allocates zero times on leaf, mismatch, and empty Vec" {
+    if std.perf.steps() != 0 { return }
+    let a = EnumEqSample.Num(42)
+    let b = EnumEqSample.Num(42)
+    let c = EnumEqSample.Num(7)
+    let p1 = EnumEqSample.Pair(3, "ok")
+    let p2 = EnumEqSample.Pair(3, "ok")
+    let empty1 = EnumEqSample.List([])
+    let empty2 = EnumEqSample.List([])
+    let one = EnumEqSample.List([EnumEqSample.Num(1)])
+    let t1 = EnumEqSample.Tagged([], 9)
+    let t2 = EnumEqSample.Tagged([], 9)
+    let t3 = EnumEqSample.Tagged([EnumEqSample.Num(1)], 9)
+
+    assert enum_eq_pair(a, b)
+    let start = std.perf.heap_allocs()
+    for _ in 0..500 {
+        assert enum_eq_pair(a, b).black_box()
+        assert !enum_eq_pair(a, c).black_box()
+        assert enum_eq_pair(p1, p2).black_box()
+        assert !enum_eq_pair(a, empty1).black_box()
+        assert enum_eq_pair(empty1, empty2).black_box()
+        assert !enum_eq_pair(empty1, one).black_box()
+        assert enum_eq_pair(t1, t2).black_box()
+        assert !enum_eq_pair(t1, t3).black_box()
+        assert (enum_cmp_pair(a, c) is .Greater).black_box()
+        assert (enum_cmp_pair(empty1, one) is .Less).black_box()
+        assert (enum_cmp_pair(t1, t2) is .Equal).black_box()
+        assert (enum_cmp_pair(t1, t3) is .Less).black_box()
+    }
+    assert std.perf.heap_allocs() - start == 0
+}
+
+test "derived Eq on recursive enum stays stack-safe on 100000-deep lists" {
+    if std.perf.steps() != 0 { return }
+    let left = enum_eq_nested(100_000, 1)
+    let right_same = enum_eq_nested(100_000, 1)
+    let right_diff = enum_eq_nested(100_000, 2)
+    assert enum_eq_pair(left, right_same)
+    assert !enum_eq_pair(left, right_diff)
+    assert enum_cmp_pair(left, right_diff) is .Less
+}
