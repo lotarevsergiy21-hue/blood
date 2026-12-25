@@ -1,0 +1,101 @@
+/// Regression tests for `Bytes.read_at` and `Vec.read_at` clamping at `std.sys.MAX_FILE_LEN`.
+namespace std.bytes.read_at_clamp_tests
+
+/// Returns the errno code raised by `Bytes.read_at`, or `0` if it succeeded, while leaving any
+/// existing prefix intact on failure.
+priv fn bytes_read_at_errno(
+    raw: i32,
+    at: u64,
+    len: u64,
+) -> i32 needs { std.os.Libc, std.test.Asserts } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("pre:")
+    let code: i32 = try {
+        let _ = buf.read_at(raw, at, len)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    assert buf.view_of().eq(b"pre:")
+    code
+}
+
+/// Returns the errno code raised by `Vec.read_at`, or `0` if it succeeded, while leaving any
+/// existing prefix intact on failure.
+priv fn vec_read_at_errno(
+    raw: i32,
+    at: u64,
+    len: u64,
+) -> i32 needs { std.os.Libc, std.test.Asserts } {
+    let buf: Vec<u8> = []
+    buf.push_str("pre:")
+    let code: i32 = try {
+        let _ = buf.read_at(raw, at, len)?
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    assert buf.view_of().eq(b"pre:")
+    code
+}
+
+test "read_at clamps ranges crossing MAX_FILE_LEN to EOF across Bytes and Vec" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("blood-read-at-max")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join_in(
+            std.path.host_flavor(),
+            std.r#test.TempDir.path(td),
+            "sample.bin",
+        )
+        std.sys.Fs.write(path, std.bytes.of_str("0123456789"))?
+        let fd = std.os.open(path, std.os.O_RDONLY, 0)?
+        defer std.os.close_quiet(move fd)
+        let raw = fd.borrow().raw_fd()
+        let max = std.sys.MAX_FILE_LEN
+
+        for edge in [max - 4, max - 1, max] {
+            let eb = std.bytes.Bytes.new()
+            eb.push_str("pre:")
+            assert eb.read_at(raw, edge, 16)? == 0
+            assert eb.view_of().eq(b"pre:")
+
+            let ev: Vec<u8> = []
+            ev.push_str("pre:")
+            assert ev.read_at(raw, edge, 16)? == 0
+            assert ev.view_of().eq(b"pre:")
+        }
+
+        // Clamping to zero at MAX_FILE_LEN avoids reserving or touching the descriptor.
+        let empty = std.bytes.Bytes.new()
+        assert empty.read_at(-1, max, 16)? == 0
+        assert empty.cap() == 0
+
+        let empty_vec: Vec<u8> = []
+        let empty_vec_cap = empty_vec.cap()
+        assert empty_vec.read_at(-1, max, 16)? == 0
+        assert empty_vec.is_empty()
+        assert (std.perf.steps() != 0 || empty_vec.cap() == empty_vec_cap)
+
+        // Below MAX_FILE_LEN, the clamped read still invokes the descriptor and reports EBADF.
+        assert bytes_read_at_errno(-1, max - 4, 16) == std.os.EBADF
+        assert vec_read_at_errno(-1, max - 4, 16) == std.os.EBADF
+
+        // Offsets strictly past MAX_FILE_LEN stay EINVAL for both zero and non-zero lengths.
+        assert bytes_read_at_errno(raw, max + 1, 0) == std.os.EINVAL
+        assert bytes_read_at_errno(raw, max + 1, 16) == std.os.EINVAL
+        assert vec_read_at_errno(raw, max + 1, 0) == std.os.EINVAL
+        assert vec_read_at_errno(raw, max + 1, 16) == std.os.EINVAL
+
+        // Huge lengths starting inside the file still read the remaining tail cleanly.
+        let tail = std.bytes.Bytes.new()
+        assert tail.read_at(raw, 2, std.u64.MAX)? == 8
+        assert tail.view_of().eq(b"23456789")
+        assert tail.cap() < 1_048_576
+
+        let tail_vec: Vec<u8> = []
+        assert tail_vec.read_at(raw, 2, std.u64.MAX)? == 8
+        assert tail_vec.view_of().eq(b"23456789")
+        assert (std.perf.steps() != 0 || tail_vec.cap() < 1_048_576)
+    }
+}
