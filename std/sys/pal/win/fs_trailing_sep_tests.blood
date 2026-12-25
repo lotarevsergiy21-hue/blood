@@ -1,0 +1,414 @@
+/// Regression tests for Windows trailing separator and trailing `.` segment handling in
+/// `win_wide_dir_base`, `win_refine_trailing_dir_errno`, `Fs.stat`, `Fs.lstat`,
+/// `Fs.stat_follow_os`, `Fs.open`, `Fs.read`, `Fs.write_atomic`, and `Fs.copy_file`.
+namespace std
+
+@derive(Copy)
+priv struct TrailingSepProbe {}
+
+/// Encodes `path` to UTF-16 and runs `win_wide_dir_base`.
+priv fn TrailingSepProbe.parse(path: str) -> Option<WinDirBase> {
+    let units = std.sys.utf8_to_utf16_nul(path)
+    win_wide_dir_base(units.view_of(), units.len() - 1)
+}
+
+/// Asserts that `path` yields `base_len` with `.SepOnly`.
+priv fn TrailingSepProbe.expect_sep(path: str, want: u64) {
+    assert TrailingSepProbe.parse(path) is .Some(WinDirBase { base_len, suffix: .SepOnly })
+        && base_len == want
+}
+
+/// Asserts that `path` yields `base_len` with `.HasDot`.
+priv fn TrailingSepProbe.expect_dot(path: str, want: u64) {
+    assert TrailingSepProbe.parse(path) is .Some(WinDirBase { base_len, suffix: .HasDot })
+        && base_len == want
+}
+
+/// Encodes `prefix` to UTF-16 and calls `win_refine_trailing_dir_errno` directly.
+priv fn TrailingSepProbe.refine(prefix: str, gle: u32, mode: WinDirErrnoMode) -> i32 {
+    let units = std.sys.to_win32_wide_path(prefix)
+    let len = units.len() - 1
+    let code = win_refine_trailing_dir_errno(win_fs_u16_ptr(units.view_of()), len, gle, mode)
+    assert units[len] == 0
+    code
+}
+
+/// Calls `std.os.open` and returns its errno code, or `0` on success (closing the descriptor).
+priv fn TrailingSepProbe.os_open_errno(path: str, flags: i32) -> i32 needs { std.os.Libc } {
+    try {
+        let fd = std.os.open(path, flags, 0)?
+        std.os.close_quiet(move fd)
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+/// Returns the `IoKind` from `Fs.stat`, or `.None` if it succeeded.
+priv fn TrailingSepProbe.stat_kind(path: str) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat(path)?
+        .None
+    } catch {
+        error => .Some(error.kind),
+    }
+}
+
+/// Returns the `IoKind` from `Fs.lstat`, or `.None` if it succeeded.
+priv fn TrailingSepProbe.lstat_kind(path: str) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        .None
+    } catch {
+        error => .Some(error.kind),
+    }
+}
+
+/// Returns the `IoKind` from `Fs.stat_follow_os`, or `.None` if it succeeded.
+priv fn TrailingSepProbe.follow_kind(path: str) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .None
+    } catch {
+        error => .Some(error.kind),
+    }
+}
+
+/// Returns the `IoKind` from `Fs.open`, or `.None` if it succeeded.
+priv fn TrailingSepProbe.open_kind(
+    path: str,
+    how: std.sys.OpenHow,
+) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, how)?
+        std.sys.Fs.close_quiet(move fd)
+        .None
+    } catch {
+        error => .Some(error.kind),
+    }
+}
+
+/// Returns the `IoKind` from `Fs.read`, or `.None` if it succeeded.
+priv fn TrailingSepProbe.read_kind(path: str) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.read(path)?
+        .None
+    } catch {
+        error => .Some(error.kind),
+    }
+}
+
+/// Returns the `IoKind` from `Fs.write_atomic`, or `.None` if it succeeded.
+priv fn TrailingSepProbe.write_atomic_kind(
+    path: str,
+) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, b"new")?
+        .None
+    } catch {
+        error => .Some(error.kind),
+    }
+}
+
+/// Returns the `IoKind` from `Fs.copy_file`, or `.None` if it succeeded.
+priv fn TrailingSepProbe.copy_kind(
+    from: str,
+    to: str,
+) -> Option<std.sys.IoKind> needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.copy_file(from, to)?
+        .None
+    } catch {
+        error => .Some(error.kind),
+    }
+}
+
+/// Asserts that `actual` holds `IoKind.NotDir`.
+priv fn TrailingSepProbe.expect_not_dir(actual: Option<std.sys.IoKind>) {
+    assert actual is .Some(.NotDir)
+}
+
+/// Asserts that `actual` holds `IoKind.NotFound`.
+priv fn TrailingSepProbe.expect_not_found(actual: Option<std.sys.IoKind>) {
+    assert actual is .Some(.NotFound)
+}
+
+/// Sets `mode` on `path` via `std.sys.set_file_mode`, propagating failure.
+priv fn TrailingSepProbe.set_mode(
+    path: str,
+    mode: u32,
+) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+/// Restores `mode` on `path` during test cleanup, ignoring secondary errors.
+priv fn TrailingSepProbe.set_mode_quiet(path: str, mode: u32) needs { std.os.Libc, std.sys.Fs } {
+    let _ = try TrailingSepProbe.set_mode(path, mode)
+}
+
+/// Converts a drive-absolute path (which may use `/` from `std.path.join`) to `\\?\...`.
+priv fn TrailingSepProbe.to_verbatim(path: str) -> str fails { std.sys.Utf16Invalid } {
+    let wide = std.sys.to_win32_wide_path(path)
+    let normalized = std.sys.utf16_to_utf8(wide)?
+    if std.path.win_is_verbatim_path(normalized) {
+        normalized
+    } else {
+        std.text.concat("\\\\?\\", normalized)
+    }
+}
+
+test "win_wide_dir_base trims non-root trailing separators and non-verbatim dot segments" {
+    assert TrailingSepProbe.parse("") is .None
+    assert TrailingSepProbe.parse("file.txt") is .None
+    assert TrailingSepProbe.parse("file.txt.") is .None
+    assert TrailingSepProbe.parse("file.txt..") is .None
+    assert TrailingSepProbe.parse("file.txt/..") is .None
+    assert TrailingSepProbe.parse("file.txt/../") is .None
+    assert TrailingSepProbe.parse(".") is .None
+    assert TrailingSepProbe.parse("./") is .None
+    assert TrailingSepProbe.parse("..") is .None
+    assert TrailingSepProbe.parse("../") is .None
+    assert TrailingSepProbe.parse("/") is .None
+    assert TrailingSepProbe.parse("\\") is .None
+    assert TrailingSepProbe.parse("/.") is .None
+    assert TrailingSepProbe.parse("C:") is .None
+    assert TrailingSepProbe.parse("C:\\") is .None
+    assert TrailingSepProbe.parse("C:\\\\") is .None
+    assert TrailingSepProbe.parse("C:/") is .None
+    assert TrailingSepProbe.parse("C:\\.") is .None
+    assert TrailingSepProbe.parse("C:\\./") is .None
+    assert TrailingSepProbe.parse("C:.") is .None
+    assert TrailingSepProbe.parse("C:./") is .None
+    assert TrailingSepProbe.parse("\\\\srv\\share\\") is .None
+    assert TrailingSepProbe.parse("\\\\srv\\share\\.") is .None
+    assert TrailingSepProbe.parse("\\\\?\\C:\\") is .None
+    assert TrailingSepProbe.parse("\\\\?\\C:\\dir\\.") is .None
+    assert TrailingSepProbe.parse("\\\\?\\C:\\file.txt\\.") is .None
+    assert TrailingSepProbe.parse("\\\\?\\C:\\dir\\.\\") is .None
+    assert TrailingSepProbe.parse("\\\\?\\C:\\file.txt/") is .None
+    assert TrailingSepProbe.parse("\\\\?\\UNC\\srv\\share\\") is .None
+    assert TrailingSepProbe.parse("\\\\.\\NUL\\") is .None
+
+    TrailingSepProbe.expect_sep("file.txt/", 8)
+    TrailingSepProbe.expect_sep("file.txt\\", 8)
+    TrailingSepProbe.expect_sep("file.txt//\\", 8)
+    TrailingSepProbe.expect_dot("file.txt/.", 8)
+    TrailingSepProbe.expect_dot("file.txt\\.", 8)
+    TrailingSepProbe.expect_dot("file.txt/./", 8)
+    TrailingSepProbe.expect_dot("file.txt/./.", 8)
+    TrailingSepProbe.expect_sep("C:file.txt/", 10)
+    TrailingSepProbe.expect_dot("C:file.txt/.", 10)
+    TrailingSepProbe.expect_dot("C:\\file.txt\\.", 11)
+    TrailingSepProbe.expect_sep("\\\\srv\\share\\file.txt\\", 20)
+    TrailingSepProbe.expect_sep("\\\\?\\C:\\file.txt\\", 15)
+    TrailingSepProbe.expect_sep("\\\\?\\C:\\file.txt\\\\", 15)
+    TrailingSepProbe.expect_sep("\\\\?\\UNC\\srv\\share\\file.txt\\", 26)
+    TrailingSepProbe.expect_sep("\\\\.\\C:\\file.txt/", 15)
+    TrailingSepProbe.expect_dot("\\\\.\\C:\\file.txt\\.", 15)
+}
+
+test "Windows Fs ops fail NotDir on trailing separator or dot on files and keep NotFound" {
+    if !(std.os.target() is .Windows) {
+        assert win_prefix_dir_kind(0, 0) is .Failed { code } && code == std.os.ENOSYS
+        return
+    }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let root = std.os.temp_dir("/tmp", "blood_win_trail_sep")?
+        defer { let _ = try std.os.remove_all(root) }
+        let file = std.path.join(root, "file.txt")
+        let dir = std.path.join(root, "dir")
+        let missing = std.path.join(root, "missing")
+        let out = std.path.join(root, "out.txt")
+        std.sys.Fs.write(file, b"abc")?
+        std.sys.Fs.create_dir(dir)?
+
+        for suffix in ["/", "\\", "//", "/.", "\\.", "/./"] {
+            let file_s = std.text.concat(file, suffix)
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.stat_kind(file_s))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.lstat_kind(file_s))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.follow_kind(file_s))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.open_kind(file_s, .Read))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.read_kind(file_s))
+        }
+        for sep in ["/", "\\"] {
+            let file_s = std.text.concat(file, sep)
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.write_atomic_kind(file_s))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.copy_kind(file_s, out))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.copy_kind(file, file_s))
+        }
+        assert TrailingSepProbe.copy_kind(file, std.text.concat(dir, "/")) is .Some(.IsDir)
+        TrailingSepProbe.expect_not_found(
+            TrailingSepProbe.copy_kind(file, std.text.concat(missing, "/")),
+        )
+
+        // Write, truncate (with and without O_CREAT), and O_DIRECTORY modes.
+        let file_dot = std.text.concat(file, "/.")
+        let file_slash = std.text.concat(file, "/")
+        TrailingSepProbe.expect_not_dir(TrailingSepProbe.open_kind(file_dot, .WriteOnly))
+        TrailingSepProbe.expect_not_dir(TrailingSepProbe.open_kind(file_dot, .Truncate))
+        TrailingSepProbe.expect_not_dir(TrailingSepProbe.open_kind(file_dot, .ReadWriteCreateTrunc))
+        assert TrailingSepProbe.os_open_errno(file_dot, std.os.O_WRONLY | std.os.O_TRUNC)
+            == std.os.ENOTDIR
+        assert TrailingSepProbe.os_open_errno(file_dot, std.os.O_CREAT | std.os.o_directory())
+            == std.os.ENOTDIR
+        assert TrailingSepProbe.os_open_errno(file_slash, std.os.O_RDONLY | std.os.o_directory())
+            == std.os.ENOTDIR
+        assert TrailingSepProbe.os_open_errno(file_dot, std.os.O_RDONLY | std.os.o_directory())
+            == std.os.ENOTDIR
+        assert TrailingSepProbe.os_open_errno(
+            file_dot,
+            std.os.O_RDONLY | std.os.o_directory() | std.os.O_TRUNC,
+        ) == std.os.ENOTDIR
+        assert std.sys.Fs.read(file)?.view_of().eq(b"abc")
+
+        let missing_dot = std.text.concat(missing, "/.")
+        TrailingSepProbe.expect_not_found(TrailingSepProbe.open_kind(missing_dot, .ReadWriteCreate))
+        assert TrailingSepProbe.os_open_errno(
+            missing_dot,
+            std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY,
+        ) == std.os.ENOENT
+        assert TrailingSepProbe.os_open_errno(missing_dot, std.os.O_CREAT | std.os.o_directory())
+            == std.os.ENOENT
+        assert !std.sys.Fs.exists(missing)?
+
+        // Read-only file.txt/. still fails NotDir on WriteOnly (not Denied).
+        let ro_file = std.path.join(root, "ro.txt")
+        std.sys.Fs.write(ro_file, b"r")?
+        TrailingSepProbe.set_mode(ro_file, 292)?
+        defer TrailingSepProbe.set_mode_quiet(ro_file, 420)
+        assert TrailingSepProbe.open_kind(ro_file, .WriteOnly) is .Some(.Denied)
+        let ro_dot = std.text.concat(ro_file, "/.")
+        TrailingSepProbe.expect_not_dir(TrailingSepProbe.open_kind(ro_dot, .WriteOnly))
+
+        // Missing paths, wildcards, and invalid characters keep NotFound.
+        for suffix in ["/", "\\", "/.", "\\."] {
+            let miss_s = std.text.concat(missing, suffix)
+            TrailingSepProbe.expect_not_found(TrailingSepProbe.stat_kind(miss_s))
+            TrailingSepProbe.expect_not_found(TrailingSepProbe.lstat_kind(miss_s))
+            TrailingSepProbe.expect_not_found(TrailingSepProbe.follow_kind(miss_s))
+            TrailingSepProbe.expect_not_found(TrailingSepProbe.open_kind(miss_s, .Read))
+            TrailingSepProbe.expect_not_found(TrailingSepProbe.read_kind(miss_s))
+        }
+        TrailingSepProbe.expect_not_found(
+            TrailingSepProbe.stat_kind(std.path.join(root, "a*/")),
+        )
+        TrailingSepProbe.expect_not_found(
+            TrailingSepProbe.stat_kind(std.path.join(root, "a<b>/")),
+        )
+
+        // Directories succeed for stat/lstat/stat_follow_os and fail IsDir for open(.Read).
+        for suffix in ["/", "\\", "/.", "\\."] {
+            let dir_s = std.text.concat(dir, suffix)
+            assert std.sys.Fs.stat(dir_s)?.kind is .Dir
+            assert std.sys.Fs.lstat(dir_s)?.kind is .Dir
+            assert std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir_s))?.kind is .Dir
+            assert TrailingSepProbe.open_kind(dir_s, .Read) is .Some(.IsDir)
+        }
+        let dir_slash = std.text.concat(dir, "/")
+        let dir_dot = std.text.concat(dir, "/.")
+        assert TrailingSepProbe.open_kind(dir_dot, .ReadWriteCreate) is .Some(.IsDir)
+        assert TrailingSepProbe.os_open_errno(dir_slash, std.os.O_RDONLY | std.os.o_directory())
+            == 0
+        assert TrailingSepProbe.os_open_errno(dir_dot, std.os.O_RDONLY | std.os.o_directory()) == 0
+        assert TrailingSepProbe.os_open_errno(
+            dir_dot,
+            std.os.O_CREAT | std.os.O_EXCL | std.os.o_directory(),
+        ) == std.os.EEXIST
+        assert TrailingSepProbe.os_open_errno(
+            dir_dot,
+            std.os.O_CREAT | std.os.O_EXCL | std.os.O_WRONLY,
+        ) == std.os.EEXIST
+        assert TrailingSepProbe.os_open_errno(dir_dot, std.os.O_CREAT | std.os.o_directory()) == 0
+        assert std.sys.Fs.stat("C:\\")?.kind is .Dir
+
+        // Verbatim paths: trim trailing backslash only, never fold a literal trailing dot or slash.
+        let v_file = TrailingSepProbe.to_verbatim(file)?
+        let v_dir = TrailingSepProbe.to_verbatim(dir)?
+        assert std.sys.Fs.exists(v_file)?
+        let v_file_bs = std.text.concat(v_file, "\\")
+        TrailingSepProbe.expect_not_dir(TrailingSepProbe.stat_kind(v_file_bs))
+        TrailingSepProbe.expect_not_dir(TrailingSepProbe.lstat_kind(v_file_bs))
+        TrailingSepProbe.expect_not_dir(TrailingSepProbe.open_kind(v_file_bs, .Read))
+        let v_file_dot = std.text.concat(v_file, "\\.")
+        TrailingSepProbe.expect_not_found(TrailingSepProbe.stat_kind(v_file_dot))
+        let v_dir_dot = std.text.concat(v_dir, "\\.")
+        TrailingSepProbe.expect_not_found(TrailingSepProbe.stat_kind(v_dir_dot))
+        let v_dir_bs = std.text.concat(v_dir, "\\")
+        assert std.sys.Fs.stat(v_dir_bs)?.kind is .Dir
+        let v_file_fs = std.text.concat(v_file, "/")
+        TrailingSepProbe.expect_not_found(TrailingSepProbe.stat_kind(v_file_fs))
+
+        // Direct check of the Windows 10 ERROR_INVALID_NAME (123) and ERROR_PATH_NOT_FOUND (3)
+        // refinement branches against live NTFS entries (Windows 11 26H2 emits ERROR_DIRECTORY).
+        assert TrailingSepProbe.refine(file, WIN_ERR_INVALID_NAME, .StatOrDirOpen)
+            == std.os.ENOTDIR
+        assert TrailingSepProbe.refine(file, WIN_ERR_INVALID_NAME, .NonDirOpen) == std.os.ENOTDIR
+        assert TrailingSepProbe.refine(missing, WIN_ERR_INVALID_NAME, .StatOrDirOpen)
+            == std.os.ENOENT
+        assert TrailingSepProbe.refine(dir, WIN_ERR_INVALID_NAME, .StatOrDirOpen) == std.os.ENOENT
+        assert TrailingSepProbe.refine(dir, WIN_ERR_PATH_NOT_FOUND, .NonDirOpen) == std.os.EISDIR
+        assert TrailingSepProbe.refine(file, WIN_ERR_ACCESS_DENIED, .NonDirOpen) == std.os.ENOTDIR
+        assert TrailingSepProbe.refine(file, WIN_ERR_ACCESS_DENIED, .StatOrDirOpen)
+            == std.os.ENOTDIR
+        assert TrailingSepProbe.refine(file, WIN_ERR_SHARING_VIOLATION, .StatOrDirOpen)
+            == std.os.ENOTDIR
+        assert TrailingSepProbe.refine(dir, WIN_ERR_ACCESS_DENIED, .StatOrDirOpen) == std.os.EACCES
+        assert TrailingSepProbe.refine(v_file, WIN_ERR_INVALID_NAME, .StatOrDirOpen)
+            == std.os.ENOTDIR
+        assert TrailingSepProbe.refine(v_dir_dot, WIN_ERR_INVALID_NAME, .StatOrDirOpen)
+            == std.os.ENOENT
+
+        // Directory junction (unprivileged on Windows): resolves to Dir even under lstat.
+        let junction = std.path.join(root, "dir_junction")
+        std.r#test.make_dir_link(junction, dir)?
+        assert std.sys.Fs.lstat(std.text.concat(junction, "/"))?.kind is .Dir
+        assert std.sys.Fs.lstat(std.text.concat(junction, "/."))?.kind is .Dir
+        assert TrailingSepProbe.open_kind(std.text.concat(junction, "/"), .Read) is .Some(.IsDir)
+        let dir_nf = std.os.O_RDONLY | std.os.o_directory() | std.os.o_nofollow()
+        assert TrailingSepProbe.os_open_errno(std.text.concat(junction, "/."), dir_nf) == 0
+        assert TrailingSepProbe.os_open_errno(std.text.concat(junction, "/./"), dir_nf) == 0
+
+        // Dangling directory junction keeps NotFound.
+        let bad_junction = std.path.join(root, "bad_junction")
+        std.r#test.make_dir_link(bad_junction, missing)?
+        let bj_s = std.text.concat(bad_junction, "/")
+        let bj_dot = std.text.concat(bad_junction, "/.")
+        TrailingSepProbe.expect_not_found(TrailingSepProbe.lstat_kind(bj_s))
+        TrailingSepProbe.expect_not_found(TrailingSepProbe.lstat_kind(bj_dot))
+
+        // File symlinks (when host privilege permits): live link fails NotDir, dangling NotFound.
+        let file_link = std.path.join(root, "file_link")
+        if std.r#test.try_make_file_link(file_link, file)? {
+            let fl_slash = std.text.concat(file_link, "/")
+            let fl_dot = std.text.concat(file_link, "/.")
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.stat_kind(fl_slash))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.lstat_kind(fl_slash))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.open_kind(fl_slash, .Read))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.stat_kind(fl_dot))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.lstat_kind(fl_dot))
+            TrailingSepProbe.expect_not_dir(TrailingSepProbe.open_kind(fl_dot, .Read))
+            assert TrailingSepProbe.refine(file_link, WIN_ERR_INVALID_NAME, .StatOrDirOpen)
+                == std.os.ENOTDIR
+
+            let dangling = std.path.join(root, "dangling_link")
+            assert std.r#test.try_make_file_link(dangling, missing)?
+            let d_s = std.text.concat(dangling, "/")
+            let d_dot = std.text.concat(dangling, "/.")
+            let d_dot_s = std.text.concat(dangling, "/./")
+            TrailingSepProbe.expect_not_found(TrailingSepProbe.stat_kind(d_s))
+            TrailingSepProbe.expect_not_found(TrailingSepProbe.lstat_kind(d_s))
+            TrailingSepProbe.expect_not_found(TrailingSepProbe.open_kind(d_s, .Read))
+            TrailingSepProbe.expect_not_found(TrailingSepProbe.stat_kind(d_dot))
+            TrailingSepProbe.expect_not_found(
+                TrailingSepProbe.open_kind(d_dot, .ReadNonBlockNoFollow),
+            )
+            TrailingSepProbe.expect_not_found(
+                TrailingSepProbe.open_kind(d_dot_s, .ReadNonBlockNoFollow),
+            )
+            assert TrailingSepProbe.refine(dangling, WIN_ERR_INVALID_NAME, .StatOrDirOpen)
+                == std.os.ENOENT
+        }
+    }
+}

@@ -4,6 +4,11 @@ namespace std;
 
 priv fn win_u16_is_sep(u: u16) -> bool { u == 47u16 || u == 92u16 }
 
+/// Whether `units[0..len]` begins with the Win32 verbatim prefix `\\?\`.
+priv fn win_u16_is_verbatim(units: [u16], len: u64) -> bool {
+    len >= 4 && units[0] == 92 && units[1] == 92 && units[2] == 63 && units[3] == 92
+}
+
 priv fn win_u16_is_ascii_alpha(u: u16) -> bool {
     (u >= 65u16 && u <= 90u16) || (u >= 97u16 && u <= 122u16)
 }
@@ -84,8 +89,7 @@ pub fn std.sys.win_check_find_fallback_path(units: [u16], len: u64) -> std.sys.W
         n += 1u64
     }
     if n == 0u64 { return std.sys.WinFindPathCheck.RootOrDot }
-    let has_verb: bool = n >= 4u64
-        && units[0] == 92u16 && units[1] == 92u16 && units[2] == 63u16 && units[3] == 92u16
+    let has_verb = win_u16_is_verbatim(units, n)
     let scan_from: u64 = if has_verb { 4u64 } else { 0u64 }
     for i in scan_from..n {
         let ch: u16 = units[i]
@@ -115,6 +119,74 @@ pub fn std.sys.win_check_find_fallback_path(units: [u16], len: u64) -> std.sys.W
         return std.sys.WinFindPathCheck.RootOrDot
     }
     std.sys.WinFindPathCheck.Ok { trimmed_len: trimmed }
+}
+
+/// Kind of trailing directory-only suffix matched by [[win_wide_dir_base]].
+@derive(Copy)
+priv enum WinDirSuffix {
+    SepOnly,
+    HasDot,
+}
+
+/// Trimmed prefix length and suffix kind when a path requires its target to be a directory.
+@derive(Copy)
+priv struct WinDirBase {
+    priv base_len: u64,
+    priv suffix: WinDirSuffix,
+}
+
+/// Returns the trimmed prefix and suffix kind when `units[0..len]` requires its target to be a
+/// directory: trailing non-root separators, or (outside `\\?\` verbatim paths) trailing `/.` or
+/// `\.` segments. Returns `.None` for plain paths, roots, and `.`/`..` leaves.
+priv fn win_wide_dir_base(units: [u16], len: u64) -> Option<WinDirBase> {
+    let cap = if len <= units.len() { len } else { units.len() }
+    let n: u64 = 0
+    while n < cap && units[n] != 0 {
+        n += 1
+    }
+    if n == 0 { return .None }
+    let is_verb = win_u16_is_verbatim(units, n)
+    let last = units[n - 1]
+    let last_is_sep = if is_verb { last == 92 } else { win_u16_is_sep(last) }
+    if !last_is_sep && (is_verb || last != 46) {
+        return .None
+    }
+    let root_len = win_wide_slice_root_len(units, n)
+    let end = n
+    let suffix: WinDirSuffix = .SepOnly
+    loop {
+        if end > root_len {
+            let ch = units[end - 1]
+            let ch_is_sep = if is_verb { ch == 92 } else { win_u16_is_sep(ch) }
+            if ch_is_sep {
+                end -= 1
+                continue
+            }
+            if !is_verb && ch == 46 && end - 1 > root_len && win_u16_is_sep(units[end - 2]) {
+                suffix = .HasDot
+                end -= 1
+                continue
+            }
+        }
+        break
+    }
+    if end == n || end <= root_len {
+        return .None
+    }
+    let leaf_start = end
+    while leaf_start > root_len {
+        let prev = units[leaf_start - 1]
+        let prev_is_sep = if is_verb { prev == 92 } else { win_u16_is_sep(prev) }
+        if prev_is_sep { break }
+        leaf_start -= 1
+    }
+    let leaf_len = end - leaf_start
+    if (leaf_len == 1 && units[leaf_start] == 46)
+        || (leaf_len == 2 && units[leaf_start] == 46 && units[leaf_start + 1] == 46)
+    {
+        return .None
+    }
+    .Some(WinDirBase { base_len: end, suffix })
 }
 
 /// Whether a Win32 stat operation follows a trailing symlink/junction.

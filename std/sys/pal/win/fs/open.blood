@@ -490,7 +490,7 @@ priv fn win_open_post_action(flags: i32, outcome: WinOpenOutcome) -> WinOpenPost
 /// passes `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (`7`) and
 /// `lpSecurityAttributes = 0` (`bInheritHandle = FALSE` -> race-free `O_CLOEXEC`). Enforces
 /// fail-closed `O_NOFOLLOW` and `O_DIRECTORY`.
-priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
+priv fn win_open_ptr(path_ptr: u64, path_len: u64, flags: i32) -> i32 fails { std.os.Errno } {
     if std.os.target() is .Windows {
         let acc_bits: i32 = flags & 3
         let is_dir_req: bool = (flags & std.os.o_directory()) != 0
@@ -498,6 +498,25 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
         let is_excl: bool = (flags & std.os.O_EXCL) != 0
         let is_nofollow: bool = win_open_nofollow(flags)
         let is_trunc: bool = (flags & std.os.O_TRUNC) != 0
+        let dir_base = win_path_dir_base(path_ptr, path_len)
+        let requires_dir = dir_base is .Some
+        let has_dot = dir_base is .Some(WinDirBase { suffix: .HasDot, .. })
+        if has_dot && (is_creat || is_trunc) {
+            if dir_base is .Some(base) {
+                match win_prefix_dir_kind(path_ptr, base.base_len) {
+                    .NonDirectory => fail std.os.Errno { code: std.os.ENOTDIR },
+                    .Directory => {
+                        if is_creat && is_excl {
+                            fail std.os.Errno { code: std.os.EEXIST }
+                        }
+                        if !is_dir_req {
+                            fail std.os.Errno { code: std.os.EISDIR }
+                        }
+                    },
+                    .Failed { code } => fail std.os.Errno { code },
+                }
+            }
+        }
         let access: u32 = if is_dir_req {
             WIN_FILE_LIST_DIRECTORY | WIN_FILE_TRAVERSE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE
         } else if acc_bits == std.os.O_RDWR {
@@ -508,7 +527,9 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
             WIN_GENERIC_READ
         }
         let defer_trunc = win_open_defer_trunc(flags)
-        let disp: u32 = if is_creat && is_excl {
+        let disp: u32 = if has_dot && (is_creat || is_trunc) {
+            WIN_OPEN_EXISTING
+        } else if is_creat && is_excl {
             WIN_CREATE_NEW
         } else if is_creat && is_trunc && !defer_trunc {
             WIN_CREATE_ALWAYS
@@ -523,7 +544,7 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
         if is_dir_req {
             cf_flags = cf_flags | WIN_FLAG_BACKUP_SEMANTICS
         }
-        if is_nofollow {
+        if is_nofollow && !has_dot {
             cf_flags = cf_flags | WIN_FLAG_OPEN_REPARSE_POINT
         }
         let need_exist_gle = defer_trunc && is_creat
@@ -545,6 +566,11 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
             (raw_h, err)
         }
         if h == std.os.WIN_INVALID_HANDLE {
+            if dir_base is .Some(base) {
+                let mode: WinDirErrnoMode = if is_dir_req { .StatOrDirOpen } else { .NonDirOpen }
+                let code = win_refine_trailing_dir_errno(path_ptr, base.base_len, gle, mode)
+                fail std.os.Errno { code }
+            }
             if gle == WIN_ERR_ACCESS_DENIED && !is_dir_req {
                 let attr: std.sys.WinFileAttrData = win_zero_attr_data()
                 let aok: i32 = provide { WinFsSys } {
@@ -555,6 +581,16 @@ priv fn win_open_ptr(path_ptr: u64, flags: i32) -> i32 fails { std.os.Errno } {
                 }
             }
             fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        if !is_dir_req && requires_dir {
+            let kind = win_handle_dir_kind(h)
+            let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(h) }
+            let code = match kind {
+                .Directory => std.os.EISDIR,
+                .NonDirectory => std.os.ENOTDIR,
+                .Failed { code } => code,
+            }
+            fail std.os.Errno { code }
         }
         // CreateFileW(OPEN_ALWAYS) sets LastError to 0 on creation and ERROR_ALREADY_EXISTS (183)
         // on opening an existing file; treat any non-zero code as existing (fail closed).
@@ -586,7 +622,7 @@ priv fn win_open_wide_vec(wide: Vec<u16>, flags: i32) -> i32 fails { std.os.Errn
     if wide.len() == 0u64 { fail std.os.Errno { code: std.os.EINVAL } }
     let fd_out: i32 = -1
     let err_code: i32 = try {
-        fd_out = win_open_ptr(win_fs_u16_ptr(wide.view_of()), flags)?
+        fd_out = win_open_ptr(win_fs_u16_ptr(wide.view_of()), wide.len() - 1, flags)?
         0
     } catch {
         std.os.Errno { code } => code,
@@ -608,7 +644,7 @@ pub fn std.rt.win_open(path: str, flags: i32, _mode: u32) -> i32 fails { std.os.
     }
     let fd_out: i32 = -1
     let err_code: i32 = try {
-        fd_out = win_open_ptr(path_ptr, flags)?
+        fd_out = win_open_ptr(path_ptr, enc.len, flags)?
         0
     } catch {
         std.os.Errno { code } => code,
