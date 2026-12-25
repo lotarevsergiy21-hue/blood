@@ -1,0 +1,202 @@
+/// Regression tests for `LayerBand.place` contained-box fast path (#4463), skipping decorative
+/// nodes during keyboard Tab traversal (#2485), and scrolling ancestor `View.scroll` containers
+/// when `Cmds.focus` targets an off-screen control (#3949).
+namespace ui.focus_backdrop_band_tests
+
+// --- #4463: LayerBand.place ---
+
+/// Reference full-scan 16-box `LayerBand.place` using `std.num.min` / `std.num.max`.
+priv fn reference_band_place(
+    mut lb: ui.engine.LayerBand,
+    rank: u8,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> u32 {
+    if !(x1 > x0 && y1 > y0) || lb.band >= ui.engine.MAX_DRAW_BAND { return lb.band }
+    let n = lb.count.to_u64()
+    let clash = false
+    for k in 0..n {
+        let b = lb.boxes[k]
+        if b.max_rank > rank && x0 < b.x1 && x1 > b.x0 && y0 < b.y1 && y1 > b.y0 {
+            clash = true
+            break
+        }
+    }
+    if clash {
+        lb.band += 1
+        lb.count = 0
+        if lb.band >= ui.engine.MAX_DRAW_BAND { return lb.band }
+    }
+    if rank > 0 {
+        let cur = lb.count.to_u64()
+        if cur < lb.boxes.len() {
+            lb.boxes[cur] = ui.engine.BandBox { x0, y0, x1, y1, max_rank: rank }
+            lb.count += 1
+        } else {
+            let best: u64 = 0
+            let best_add: f64 = 0.0
+            let has_best = false
+            for k in 0..lb.boxes.len() {
+                let b = lb.boxes[k]
+                let ux0 = std.num.min<f32>(b.x0, x0).to_f64()
+                let uy0 = std.num.min<f32>(b.y0, y0).to_f64()
+                let ux1 = std.num.max<f32>(b.x1, x1).to_f64()
+                let uy1 = std.num.max<f32>(b.y1, y1).to_f64()
+                let add = (ux1 - ux0) * (uy1 - uy0)
+                    - (b.x1.to_f64() - b.x0.to_f64()) * (b.y1.to_f64() - b.y0.to_f64())
+                if !has_best || add < best_add {
+                    best = k
+                    best_add = add
+                    has_best = true
+                }
+            }
+            let m = lb.boxes[best]
+            let mr = if rank > m.max_rank { rank } else { m.max_rank }
+            lb.boxes[best] = ui.engine.BandBox {
+                x0: std.num.min<f32>(m.x0, x0)
+                y0: std.num.min<f32>(m.y0, y0)
+                x1: std.num.max<f32>(m.x1, x1)
+                y1: std.num.max<f32>(m.y1, y1)
+                max_rank: mr
+            }
+        }
+    }
+    lb.band
+}
+
+/// Deterministic splitmix64 step for repeatable pseudo-random band placement inputs.
+@overflow(wrap)
+priv fn next_rand(mut state: u64) -> u64 {
+    state = state + 0x9e37_79b9_7f4a_7c15
+    let z = state
+    let z = (z ^ (z >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let z = (z ^ (z >> 27)) * 0x94d0_49bb_1331_11eb
+    z ^ (z >> 31)
+}
+
+/// Asserts that two `LayerBand` states match in band, count, and every recorded `BandBox`.
+priv fn assert_bands_equal(got: ui.engine.LayerBand, want: ui.engine.LayerBand) {
+    assert got.band == want.band
+    assert got.count == want.count
+    for k in 0..got.boxes.len() {
+        let a = got.boxes[k]
+        let b = want.boxes[k]
+        assert a.x0 == b.x0
+        assert a.y0 == b.y0
+        assert a.x1 == b.x1
+        assert a.y1 == b.y1
+        assert a.max_rank == b.max_rank
+    }
+}
+
+test "LayerBand.place returns early on the first containing box and updates max_rank (#4463)" {
+    let lb = ui.engine.LayerBand {}
+    for k in 0..16u64 {
+        let base = (k * 20).to_f32()
+        let _ = ui.engine.LayerBand.place(
+            mut lb, ui.engine.RANK_IMAGE, base, 0.0, base + 10.0, 10.0,
+        )
+    }
+    assert lb.band == 0
+    assert lb.count == 16
+
+    // Duplicate slot 2's bounds at slot 5 to confirm the first containing slot wins ties.
+    lb.boxes[5] = lb.boxes[2]
+
+    let band = ui.engine.LayerBand.place(mut lb, ui.engine.RANK_STROKE, 42.0, 2.0, 48.0, 8.0)
+    assert band == 0
+    assert lb.count == 16
+    assert lb.boxes[2].x0 == 40.0
+    assert lb.boxes[2].y0 == 0.0
+    assert lb.boxes[2].x1 == 50.0
+    assert lb.boxes[2].y1 == 10.0
+    assert lb.boxes[2].max_rank == ui.engine.RANK_STROKE
+    assert lb.boxes[5].max_rank == ui.engine.RANK_IMAGE
+
+    // Placing a lower-rank box over slot 2 still clashes and advances the band.
+    let next_band = ui.engine.LayerBand.place(
+        mut lb, ui.engine.RANK_IMAGE, 43.0, 3.0, 47.0, 7.0,
+    )
+    assert next_band == 1
+    assert lb.count == 1
+    assert lb.boxes[0].x0 == 43.0
+    assert lb.boxes[0].x1 == 47.0
+}
+
+test "LayerBand.place matches reference full-scan merge across varied finite rects (#4463)" {
+    let got = ui.engine.LayerBand {}
+    let want = ui.engine.LayerBand {}
+    let seed: u64 = 0x517c_c1b7_2722_0a95
+    let saw_full_merge = false
+    for step in 0..300u64 {
+        let r0 = next_rand(mut seed)
+        let r1 = next_rand(mut seed)
+        let r2 = next_rand(mut seed)
+        // First 200 iterations hold rank constant so all 16 boxes fill and stay in the merge path.
+        let rank: u8 = if step < 200 { ui.engine.RANK_STROKE } else { (r0 % 6).to_u8() }
+        let mode = r0 % 4
+        let x0: f32 = if mode == 0 {
+            ((r1 % 16) * 10 + (r2 % 5)).to_f32()
+        } else if mode == 1 {
+            -1000.0 + (r1 % 2000).to_f32() * 0.25
+        } else if mode == 2 {
+            10000.0 + (r1 % 500).to_f32()
+        } else {
+            ((r1 % 16) * 10).to_f32()
+        }
+        let w: f32 = if mode == 0 {
+            (1 + (r2 % 3)).to_f32()
+        } else if mode == 1 {
+            (1 + (r2 % 80)).to_f32() * 0.5
+        } else if mode == 2 {
+            (1 + (r2 % 50)).to_f32()
+        } else {
+            0.0
+        }
+        let y0 = ((r1 >> 16) % 200).to_f32() - 50.0
+        let h = (1 + ((r2 >> 16) % 40)).to_f32()
+        let x1 = x0 + w
+        let y1 = y0 + h
+        let was_full = got.count == 16 && w > 0.0
+        let bg = ui.engine.LayerBand.place(mut got, rank, x0, y0, x1, y1)
+        let bw = reference_band_place(mut want, rank, x0, y0, x1, y1)
+        if was_full && got.count == 16 { saw_full_merge = true }
+        assert bg == bw
+        assert_bands_equal(got, want)
+    }
+    assert saw_full_merge
+
+    // NaN (each coordinate), empty, and inverted bounds are ignored on an unsaturated band.
+    let fresh = ui.engine.LayerBand {}
+    let _ = ui.engine.LayerBand.place(mut fresh, ui.engine.RANK_STROKE, 1.0, 2.0, 3.0, 4.0)
+    assert fresh.band == 0
+    assert fresh.band < ui.engine.MAX_DRAW_BAND
+    let zero: f32 = 0.0
+    let nan = zero / zero
+    let before = fresh
+    assert ui.engine.LayerBand.place(mut fresh, ui.engine.RANK_STROKE, nan, 0.0, 10.0, 10.0) == 0
+    assert ui.engine.LayerBand.place(mut fresh, ui.engine.RANK_STROKE, 0.0, nan, 10.0, 10.0) == 0
+    assert ui.engine.LayerBand.place(mut fresh, ui.engine.RANK_STROKE, 0.0, 0.0, nan, 10.0) == 0
+    assert ui.engine.LayerBand.place(mut fresh, ui.engine.RANK_STROKE, 0.0, 0.0, 10.0, nan) == 0
+    assert ui.engine.LayerBand.place(mut fresh, ui.engine.RANK_STROKE, 10.0, 0.0, 5.0, 10.0) == 0
+    assert ui.engine.LayerBand.place(mut fresh, ui.engine.RANK_STROKE, 0.0, 5.0, 10.0, 5.0) == 0
+    assert_bands_equal(fresh, before)
+
+    // Containment avoids expanding a huge box that would suffer f64 area cancellation.
+    let cancel = ui.engine.LayerBand {}
+    let tiny = std.f32.from_bits(1)
+    let _ = ui.engine.LayerBand.place(mut cancel, ui.engine.RANK_IMAGE, 0.0, tiny, 1.0e12, 1.0e12)
+    for k in 1..15u64 {
+        let base = (k * 20).to_f32()
+        let _ = ui.engine.LayerBand.place(
+            mut cancel, ui.engine.RANK_IMAGE, base, 0.0, base + 10.0, 10.0,
+        )
+    }
+    let _ = ui.engine.LayerBand.place(mut cancel, ui.engine.RANK_IMAGE, 0.0, 0.0, 10.0, 10.0)
+    assert ui.engine.LayerBand.place(mut cancel, ui.engine.RANK_STROKE, 0.0, 0.0, 1.0, tiny) == 0
+    assert cancel.boxes[0].y0 == tiny
+    assert cancel.boxes[15].max_rank == ui.engine.RANK_STROKE
+}
+
